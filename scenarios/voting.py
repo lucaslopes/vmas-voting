@@ -18,7 +18,7 @@ from vmas.simulator.utils import Color, ScenarioUtils, X, Y
 class Scenario(BaseScenario):
     def make_world(self, batch_dim: int, device: torch.device, **kwargs):
         self.n_agents = kwargs.pop("n_agents", 3)
-        self.shared_rew = kwargs.pop("shared_rew", True)
+        self.shared_rew = kwargs.pop("shared_rew", False)
 
         self.comms_range = kwargs.pop("comms_range", 0.0)
         self.lidar_range = kwargs.pop("lidar_range", 0.2)
@@ -32,6 +32,24 @@ class Scenario(BaseScenario):
         self.collisions = kwargs.pop("collisions", True)
         self.spawn_same_pos = kwargs.pop("spawn_same_pos", False)
         self.norm = kwargs.pop("norm", True)
+        
+        # Topology visualization parameters
+        self.topology_view = kwargs.pop("topology_view", "average")
+        supported_views = ["average", "single", "overlay"]
+        if self.topology_view not in supported_views:
+            raise ValueError(
+                f"Unsupported topology_view: {self.topology_view}. "
+                f"Supported views: {supported_views}"
+            )
+        
+        self.topology_agent_index = kwargs.pop("topology_agent_index", 0)
+        if not isinstance(self.topology_agent_index, int):
+            raise ValueError("topology_agent_index must be an integer")
+        if self.topology_agent_index < 0 or self.topology_agent_index >= self.n_agents:
+            raise ValueError(
+                f"topology_agent_index must be in range [0, {self.n_agents}), "
+                f"got {self.topology_agent_index}"
+            )
         
         # Aggregation method for computing outcome position
         self.aggregation_method = kwargs.pop("aggregation_method", "mean")
@@ -146,6 +164,9 @@ class Scenario(BaseScenario):
             ]
             for _ in range(self.n_agents)
         ]
+        
+        # Set agent colors to match their topology colormaps
+        self._set_agent_colors(world, device)
 
         return world
 
@@ -436,33 +457,212 @@ class Scenario(BaseScenario):
 
     def density_for_plot(self, env_index):
         def f(x):
-            # Average all agents' topologies for consensus visualization
-            samples = []
-            for agent_idx in range(self.n_agents):
-                sample = self.sample_single_env(
+            if self.topology_view == "single":
+                # Return only the specified agent's topology
+                return self.sample_single_env(
                     torch.tensor(x, dtype=torch.float32, device=self.world.device),
                     env_index=env_index,
-                    agent_index=agent_idx,
+                    agent_index=self.topology_agent_index,
                 )
-                samples.append(sample)
-            # Average across all agents
-            avg_sample = torch.stack(samples, dim=0).mean(dim=0)
-            return avg_sample
+            else:
+                # Average all agents' topologies for consensus visualization
+                samples = []
+                for agent_idx in range(self.n_agents):
+                    sample = self.sample_single_env(
+                        torch.tensor(x, dtype=torch.float32, device=self.world.device),
+                        env_index=env_index,
+                        agent_index=agent_idx,
+                    )
+                    samples.append(sample)
+                # Average across all agents
+                avg_sample = torch.stack(samples, dim=0).mean(dim=0)
+                return avg_sample
 
+        return f
+
+    def _get_colormaps(self):
+        """
+        Get the list of colormaps for agent topology visualization.
+        Returns both base matplotlib colormaps and custom colormaps.
+        """
+        from matplotlib.colors import LinearSegmentedColormap
+        import matplotlib.pyplot as plt
+        
+        # Base color-based colormaps from matplotlib
+        base_colormaps = [
+            'Greens', 'Oranges', 'Blues', 'Reds', 'Purples', 
+            'YlOrBr', 'Greys', 'pink', 'copper', 'bone'
+        ]
+        
+        # Create additional custom colormaps for more distinct colors
+        custom_colors = [
+            # Teal variations
+            ['#e0f7fa', '#b2ebf2', '#4dd0e1', '#00acc1', '#006064'],
+            # Brown variations
+            ['#efebe9', '#d7ccc8', '#a1887f', '#6d4c41', '#3e2723'],
+            # Lime variations
+            ['#f1f8e9', '#dcedc8', '#aed581', '#689f38', '#33691e'],
+            # Indigo variations
+            ['#e8eaf6', '#c5cae9', '#7986cb', '#3f51b5', '#1a237e'],
+            # Amber variations
+            ['#fff8e1', '#ffecb3', '#ffc107', '#ff8f00', '#e65100'],
+            # Deep Purple variations
+            ['#ede7f6', '#d1c4e9', '#9575cd', '#5e35b1', '#311b92'],
+            # Light Blue variations
+            ['#e1f5fe', '#b3e5fc', '#03a9f4', '#0277bd', '#01579b'],
+            # Deep Orange variations
+            ['#fbe9e7', '#ffccbc', '#ff5722', '#d84315', '#bf360c'],
+            # Cyan variations
+            ['#e0f7fa', '#b2ebf2', '#00bcd4', '#0097a7', '#006064'],
+            # Emerald variations
+            ['#e8f5e9', '#c8e6c9', '#81c784', '#4caf50', '#1b5e20'],
+            # Magenta variations
+            ['#fce4ec', '#f8bbd0', '#f48fb1', '#c2185b', '#880e4f'],
+            # Navy variations
+            ['#e3f2fd', '#90caf9', '#2196f3', '#1565c0', '#0d47a1'],
+            # Olive variations
+            ['#f9fbe7', '#f0f4c3', '#cddc39', '#827717', '#558b2f'],
+            # Maroon variations
+            ['#ffebee', '#ffcdd2', '#e91e63', '#c2185b', '#880e4f'],
+            # Turquoise variations
+            ['#e0f2f1', '#b2dfdb', '#26a69a', '#00695c', '#004d40'],
+        ]
+        
+        # Create custom colormaps from color lists
+        custom_colormaps = []
+        for i, colors in enumerate(custom_colors):
+            cmap_name = f'custom_{i}'
+            custom_colormaps.append(LinearSegmentedColormap.from_list(cmap_name, colors))
+        
+        # Combine base and custom colormaps
+        all_colormaps = []
+        for cmap_name in base_colormaps:
+            all_colormaps.append(plt.get_cmap(cmap_name))
+        all_colormaps.extend(custom_colormaps)
+        
+        return all_colormaps
+    
+    def _get_color_from_colormap(self, cmap, value=0.75):
+        """
+        Extract a representative RGB color from a colormap.
+        
+        Args:
+            cmap: Matplotlib colormap object
+            value: Value between 0 and 1 to sample from the colormap (default 0.75 for mid-high intensity)
+            
+        Returns:
+            Tuple of (r, g, b) values in range [0, 1]
+        """
+        rgba = cmap(value)
+        # Convert to tuple to ensure it can be unpacked properly
+        return tuple(rgba[:3])  # Return RGB as tuple, ignore alpha
+    
+    def _set_agent_colors(self, world, device):
+        """
+        Set agent colors to match their topology colormaps.
+        Only applies when topology_view is 'overlay' or 'single'.
+        """
+        if self.topology_view in ["overlay", "single"]:
+            all_colormaps = self._get_colormaps()
+            
+            for agent_idx, agent in enumerate(world.agents):
+                if self.topology_view == "overlay":
+                    cmap = all_colormaps[agent_idx % len(all_colormaps)]
+                else:  # single mode
+                    cmap = all_colormaps[self.topology_agent_index % len(all_colormaps)]
+                    # Only color the selected agent in single mode
+                    if agent_idx != self.topology_agent_index:
+                        continue
+                
+                # Get representative color from colormap (use 0.75 for good visibility)
+                rgb = self._get_color_from_colormap(cmap, value=0.75)
+                
+                # Create a custom color wrapper that can be unpacked and indexed
+                # vmas does *self.color[env_index] or *self.color, so we need it to be unpackable
+                # The color should be a tuple/list that can be unpacked with *
+                color_tuple = tuple(rgb)  # Direct tuple of (r, g, b) values
+                
+                # Store as a list that can be indexed per environment
+                # For batching, we'll use the same color for all environments
+                color_list = [color_tuple] * world.batch_dim
+                
+                class ColorWrapper:
+                    def __init__(self, color_list):
+                        self.colors = color_list
+                    
+                    def __getitem__(self, idx):
+                        # Return tuple that can be unpacked: *color_wrapper[env_index]
+                        return self.colors[idx]
+                    
+                    def __iter__(self):
+                        # Allow unpacking directly: *color_wrapper
+                        # This returns an iterator over the first color (r, g, b)
+                        return iter(self.colors[0])
+                
+                color_wrapper = ColorWrapper(color_list)
+                
+                # Set the color property (vmas uses u_color for agent rendering)
+                if hasattr(agent, 'u_color'):
+                    agent.u_color = color_wrapper
+                elif hasattr(agent, 'color'):
+                    agent.color = color_wrapper
+
+    def density_for_plot_single_agent(self, env_index, agent_index: int):
+        """
+        Helper method that returns a function for a specific agent's topology.
+        
+        Args:
+            env_index: Environment index
+            agent_index: Index of the agent whose topology to plot
+            
+        Returns:
+            Function that takes position x and returns the agent's topology value
+        """
+        def f(x):
+            return self.sample_single_env(
+                torch.tensor(x, dtype=torch.float32, device=self.world.device),
+                env_index=env_index,
+                agent_index=agent_index,
+            )
         return f
 
     def extra_render(self, env_index: int = 0):
         from vmas.simulator import rendering
         from vmas.simulator.rendering import render_function_util
 
-        # Function
-        geoms = [
-            render_function_util(
+        # Topology visualization based on topology_view mode
+        geoms = []
+        
+        if self.topology_view == "overlay":
+            # Overlay mode: render each agent's topology with distinct colormaps
+            # Note: render_function_util doesn't support custom colormaps per agent,
+            # so all heatmaps will use the default colormap. However, agent colors
+            # will still match their assigned colormaps for visual distinction.
+            overlay_alpha = self.alpha_plot / self.n_agents
+            
+            for agent_idx in range(self.n_agents):
+                geom = render_function_util(
+                    f=self.density_for_plot_single_agent(env_index=env_index, agent_index=agent_idx),
+                    plot_range=(self.xdim, self.ydim),
+                    cmap_alpha=overlay_alpha,
+                )
+                geoms.append(geom)
+        elif self.topology_view == "single":
+            # Single mode: render only the specified agent's topology
+            geom = render_function_util(
+                f=self.density_for_plot_single_agent(env_index=env_index, agent_index=self.topology_agent_index),
+                plot_range=(self.xdim, self.ydim),
+                cmap_alpha=self.alpha_plot,
+            )
+            geoms.append(geom)
+        else:
+            # Average mode (default): render averaged topology
+            geom = render_function_util(
                 f=self.density_for_plot(env_index=env_index),
                 plot_range=(self.xdim, self.ydim),
                 cmap_alpha=self.alpha_plot,
             )
-        ]
+            geoms.append(geom)
 
         # Communication lines
         for i, agent1 in enumerate(self.world.agents):
@@ -533,7 +733,12 @@ if __name__ == "__main__":
         max_steps=500,
         # Scenario specific arguments
         n_agents=3,
-        shared_rew=True,
+        shared_rew=False,
+        topology_view="overlay",
+        topology_agent_index=0,
+        aggregation_method="mean",
+        # aggregation_weights=None,
+        # alpha_plot=0.5,
     )
 
     for i in range(500):
