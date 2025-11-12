@@ -32,6 +32,47 @@ class Scenario(BaseScenario):
         self.collisions = kwargs.pop("collisions", True)
         self.spawn_same_pos = kwargs.pop("spawn_same_pos", False)
         self.norm = kwargs.pop("norm", True)
+        
+        # Aggregation method for computing outcome position
+        self.aggregation_method = kwargs.pop("aggregation_method", "mean")
+        supported_methods = ["mean", "centroid", "median", "geometric_median", "weighted_mean", "min", "max"]
+        if self.aggregation_method not in supported_methods:
+            raise ValueError(
+                f"Unsupported aggregation_method: {self.aggregation_method}. "
+                f"Supported methods: {supported_methods}"
+            )
+        
+        # Handle weights for weighted_mean
+        if self.aggregation_method == "weighted_mean":
+            aggregation_weights = kwargs.pop("aggregation_weights", None)
+            if aggregation_weights is None:
+                # Default to uniform weights, expand to batch dimension
+                uniform_weights = torch.ones(self.n_agents, device=device, dtype=torch.float32) / self.n_agents
+                self.aggregation_weights = uniform_weights.unsqueeze(0).expand(batch_dim, -1)
+            else:
+                # Convert to tensor if needed and ensure correct shape
+                if not isinstance(aggregation_weights, torch.Tensor):
+                    aggregation_weights = torch.tensor(aggregation_weights, device=device, dtype=torch.float32)
+                # Ensure shape is (n_agents,) or (batch_dim, n_agents)
+                if aggregation_weights.dim() == 1:
+                    if len(aggregation_weights) != self.n_agents:
+                        raise ValueError(f"aggregation_weights must have length {self.n_agents}, got {len(aggregation_weights)}")
+                    # Expand to batch dimension if needed
+                    self.aggregation_weights = aggregation_weights.unsqueeze(0).expand(batch_dim, -1)
+                elif aggregation_weights.dim() == 2:
+                    if aggregation_weights.shape != (batch_dim, self.n_agents):
+                        raise ValueError(
+                            f"aggregation_weights must have shape ({batch_dim}, {self.n_agents}), "
+                            f"got {aggregation_weights.shape}"
+                        )
+                    self.aggregation_weights = aggregation_weights
+                else:
+                    raise ValueError("aggregation_weights must be 1D or 2D tensor")
+                # Normalize weights to sum to 1 for each batch dimension
+                self.aggregation_weights = self.aggregation_weights / self.aggregation_weights.sum(dim=-1, keepdim=True)
+        else:
+            self.aggregation_weights = None
+        
         ScenarioUtils.check_kwargs_consumed(kwargs)
 
         assert not (self.spawn_same_pos and self.collisions)
@@ -253,12 +294,97 @@ class Scenario(BaseScenario):
                         sample = self.sample(pos, agent_index=agent_idx, norm=False)
                         self.max_pdf[:, agent_idx] = torch.maximum(self.max_pdf[:, agent_idx], sample)
 
+    def _compute_outcome_pos(self, agent_positions: Tensor) -> Tensor:
+        """
+        Compute aggregate outcome position using the specified aggregation method.
+        
+        Args:
+            agent_positions: Stacked agent positions tensor of shape (n_agents, batch_dim, 2)
+            
+        Returns:
+            Outcome position tensor of shape (batch_dim, 2)
+        """
+        method = self.aggregation_method
+        
+        if method == "mean" or method == "centroid":
+            return agent_positions.mean(dim=0)
+        
+        elif method == "median":
+            return agent_positions.median(dim=0)[0]
+        
+        elif method == "geometric_median":
+            # Weiszfeld algorithm for geometric median (L1 median)
+            # Initialize with mean
+            outcome_pos = agent_positions.mean(dim=0)  # Shape: (batch_dim, 2)
+            max_iterations = 50
+            tolerance = 1e-6
+            epsilon = 1e-8  # Small epsilon to avoid division by zero
+            
+            for _ in range(max_iterations):
+                # Compute distances from current estimate to all agent positions
+                # outcome_pos: (batch_dim, 2), agent_positions: (n_agents, batch_dim, 2)
+                # We need to compute distances for each batch and agent
+                diff = agent_positions - outcome_pos.unsqueeze(0)  # (n_agents, batch_dim, 2)
+                distances = torch.linalg.vector_norm(diff, dim=-1)  # (n_agents, batch_dim)
+                
+                # Handle case where distance is zero (estimate equals agent position)
+                distances = torch.clamp(distances, min=epsilon)
+                
+                # Compute weights: 1 / distance
+                weights = 1.0 / distances  # (n_agents, batch_dim)
+                
+                # Compute new estimate: sum(agent_pos / dist) / sum(1 / dist)
+                # weights: (n_agents, batch_dim), agent_positions: (n_agents, batch_dim, 2)
+                weighted_sum = (agent_positions * weights.unsqueeze(-1)).sum(dim=0)  # (batch_dim, 2)
+                weight_sum = weights.sum(dim=0, keepdim=True)  # (1, batch_dim)
+                new_outcome_pos = weighted_sum / weight_sum  # (batch_dim, 2)
+                
+                # Check convergence
+                change = torch.linalg.vector_norm(new_outcome_pos - outcome_pos, dim=-1)  # (batch_dim,)
+                if (change < tolerance).all():
+                    break
+                
+                outcome_pos = new_outcome_pos
+            
+            return outcome_pos
+        
+        elif method == "weighted_mean":
+            # Weighted average using aggregation_weights
+            # self.aggregation_weights: (batch_dim, n_agents) or (1, n_agents) if expanded
+            # agent_positions: (n_agents, batch_dim, 2)
+            if self.aggregation_weights.dim() == 1:
+                # Expand if needed
+                weights = self.aggregation_weights.unsqueeze(0).expand(agent_positions.shape[1], -1)
+            else:
+                weights = self.aggregation_weights  # (batch_dim, n_agents)
+            
+            # Reshape for broadcasting: (batch_dim, n_agents, 1)
+            weights = weights.unsqueeze(-1)  # (batch_dim, n_agents, 1)
+            
+            # Transpose agent_positions to (batch_dim, n_agents, 2) for easier broadcasting
+            agent_positions_t = agent_positions.transpose(0, 1)  # (batch_dim, n_agents, 2)
+            
+            # Compute weighted sum: (batch_dim, n_agents, 2) * (batch_dim, n_agents, 1) -> (batch_dim, n_agents, 2)
+            weighted_sum = (agent_positions_t * weights).sum(dim=1)  # (batch_dim, 2)
+            # Weights already normalized, so we can just use the sum
+            return weighted_sum
+        
+        elif method == "min":
+            return agent_positions.min(dim=0)[0]
+        
+        elif method == "max":
+            return agent_positions.max(dim=0)[0]
+        
+        else:
+            # Fallback to mean (should not reach here due to validation)
+            return agent_positions.mean(dim=0)
+
     def reward(self, agent: Agent) -> Tensor:
         is_first = self.world.agents.index(agent) == 0
         if is_first:
-            # Compute aggregate outcome point (centroid of all agent positions)
+            # Compute aggregate outcome point using specified aggregation method
             agent_positions = torch.stack([a.state.pos for a in self.world.agents], dim=0)
-            outcome_pos = agent_positions.mean(dim=0)  # Shape: (batch_dim, 2)
+            outcome_pos = self._compute_outcome_pos(agent_positions)  # Shape: (batch_dim, 2)
             
             # Sample each agent's topology at the common outcome point
             for agent_idx, a in enumerate(self.world.agents):
