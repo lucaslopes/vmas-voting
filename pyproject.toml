@@ -1,0 +1,10 @@
+[project]
+name = "vmas-voting"
+version = "0.1.0"
+description = "VMAS-based voting scenarios"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "torch>=2.7.1",
+    "vmas>=1.5.0",
+]
