@@ -1,7 +1,19 @@
-#  Copyright (c) ProrokLab.
-#
-#  This source code is licensed under the license found in the
-#  LICENSE file in the root directory of this source tree.
+"""
+Multi-Agent Reinforcement Learning (MARL) scenario for collective decision-making through
+emergent convergence. Agents "dance" in a 2D preference space, each with a known Gaussian
+mixture preference distribution. Through their movements and interactions, agents collectively
+determine an aggregate outcome position (via mean, median, or other aggregation methods).
+
+The goal is to observe whether agents can converge to an ideal outcome point (e.g., Nash
+equilibrium, maximin, or other social choice solutions) through decentralized learning.
+
+While this scenario operates in a 2D space with known preference distributions, the underlying
+hypothesis is that if this MARL approach successfully converges to ideal outcomes in this
+simplified setting, it may also work in realistic conditions: N-dimensional preference spaces
+with private (unknown) preference distributions. The 2D case serves as a proof-of-concept that
+decentralized agents can discover optimal collective decisions through local interactions.
+"""
+
 from typing import Callable, Dict
 
 import torch
@@ -9,7 +21,7 @@ from torch import Tensor
 from torch.distributions import MultivariateNormal
 
 import vmas
-from vmas.simulator.core import Agent, Entity, Line, Sphere, World
+from vmas.simulator.core import Agent, Entity, Line, Sphere, World, Landmark
 from vmas.simulator.scenario import BaseScenario
 from vmas.simulator.sensors import Lidar
 from vmas.simulator.utils import Color, ScenarioUtils, X, Y
@@ -51,6 +63,15 @@ class Scenario(BaseScenario):
                 f"got {self.topology_agent_index}"
             )
         
+        # Side plots for individual agent topologies
+        self.show_side_plots = kwargs.pop("show_side_plots", True)
+        self.side_plot_size = kwargs.pop("side_plot_size", 0.2)  # Size relative to main plot (20% default)
+        self.side_plot_spacing = kwargs.pop("side_plot_spacing", 0.1)  # Spacing from main plot edges
+        self.side_plot_padding = kwargs.pop("side_plot_padding", 1.2)  # Padding factor for viewport (1.2 = 20% extra, 2.0 = 100% extra)
+        
+        # Spacing between main plot and side plots (creates blank space)
+        self.border_width = kwargs.pop("border_width", 0.15)  # Spacing/gap between main plot and side plots
+        
         # Aggregation method for computing outcome position
         self.aggregation_method = kwargs.pop("aggregation_method", "mean")
         supported_methods = ["mean", "centroid", "median", "geometric_median", "weighted_mean", "min", "max"]
@@ -91,6 +112,45 @@ class Scenario(BaseScenario):
         else:
             self.aggregation_weights = None
         
+        # Outcome visualization parameters
+        self.show_outcome_point = kwargs.pop("show_outcome_point", True)
+        self.show_outcome_path = kwargs.pop("show_outcome_path", True)
+        self.outcome_path_max_length = kwargs.pop("outcome_path_max_length", None)
+        
+        # Ice-like movement physics parameters (zero-gravity walking feel)
+        self.ice_physics_enabled = kwargs.pop("ice_physics_enabled", True)
+        self.impulse_strength = kwargs.pop("impulse_strength", 0.4)  # Multiplier for action impulses (lower = smoother, less immediate)
+        self.damping_coefficient = kwargs.pop("damping_coefficient", 0.98)  # Friction (0.0-1.0, higher = less friction, more floaty)
+        self.restoration_strength = kwargs.pop("restoration_strength", 0.01)  # Force pulling velocity toward zero (lower = smoother drift)
+        self.max_velocity = kwargs.pop("max_velocity", None)  # Optional max velocity limit
+        
+        # Ideal outcome calculation parameters
+        self.ideal_outcome_method = kwargs.pop("ideal_outcome_method", "maximin")
+        supported_ideal_methods = ["maximin", "minimax_distance", "minimax_regret", "social_welfare", "nash", "geometric_median", "centroid", "median"]
+        if self.ideal_outcome_method not in supported_ideal_methods:
+            raise ValueError(
+                f"Unsupported ideal_outcome_method: {self.ideal_outcome_method}. "
+                f"Supported methods: {supported_ideal_methods}"
+            )
+        
+        # Distance function parameters for price of anarchy
+        self.distance_method = kwargs.pop("distance_method", "euclidean")
+        supported_distance_methods = ["euclidean", "manhattan", "weighted_euclidean", "chebyshev", "minkowski"]
+        if self.distance_method not in supported_distance_methods:
+            raise ValueError(
+                f"Unsupported distance_method: {self.distance_method}. "
+                f"Supported methods: {supported_distance_methods}"
+            )
+        self.minkowski_p = kwargs.pop("minkowski_p", 2.0)  # Parameter for Minkowski distance
+        
+        # Ideal outcome visualization parameters
+        self.show_ideal_outcome = kwargs.pop("show_ideal_outcome", True)
+        
+        # Convergence detection parameters for Nash equilibrium
+        self.convergence_threshold = kwargs.pop("convergence_threshold", 0.01)  # Maximum position change to consider converged
+        self.convergence_window = kwargs.pop("convergence_window", 10)  # Number of steps to check for stability
+        self.equilibrium_check_interval = kwargs.pop("equilibrium_check_interval", 5)  # How often to check for equilibrium
+        
         ScenarioUtils.check_kwargs_consumed(kwargs)
 
         assert not (self.spawn_same_pos and self.collisions)
@@ -113,6 +173,26 @@ class Scenario(BaseScenario):
         self.agent_yspawn_range = 0 if self.spawn_same_pos else self.ydim
         self.x_semidim = self.xdim - self.agent_radius
         self.y_semidim = self.ydim - self.agent_radius
+        
+        # Expand world bounds to accommodate side plots if enabled
+        if self.show_side_plots:
+            # Calculate maximum extent needed for side plots by computing all positions
+            # This ensures we account for grid-arranged plots when n_agents > 4
+            max_x_extent, max_y_extent = self._calculate_side_plot_extents()
+            
+            # To prevent cropping from a non-square aspect ratio, make the world square
+            # by using the maximum required dimension for both axes.
+            max_extent = max(max_x_extent, max_y_extent)
+
+            # Add padding factor to ensure side plots aren't cropped by viewport
+            max_extent *= self.side_plot_padding
+
+            # Expand semidims equally
+            # Note: semidim is half-dimension from center, so we use max_extent directly
+            # TEMPORARY: Set extreme zoom out value for testing viewport responsiveness
+            # This will help us verify if VMAS uses world bounds for viewport
+            self.x_semidim = max(self.x_semidim, max_extent, 10.0)  # Force to at least 10.0 for testing
+            self.y_semidim = max(self.y_semidim, max_extent, 10.0)  # Force to at least 10.0 for testing
 
         # Make world
         world = World(
@@ -121,7 +201,12 @@ class Scenario(BaseScenario):
             x_semidim=self.x_semidim,
             y_semidim=self.y_semidim,
         )
-        entity_filter_agents: Callable[[Entity], bool] = lambda e: isinstance(e, Agent)
+        # Entity filter for Lidar: only include voting agents (first n_agents)
+        # This excludes viewport anchor agents which have collide=False and would cause assertion errors
+        voting_agent_names = {f"agent_{i}" for i in range(self.n_agents)}
+        entity_filter_agents: Callable[[Entity], bool] = lambda e: (
+            isinstance(e, Agent) and e.name in voting_agent_names
+        )
         for i in range(self.n_agents):
             agent = Agent(
                 name=f"agent_{i}",
@@ -146,6 +231,48 @@ class Scenario(BaseScenario):
 
             world.add_agent(agent)
 
+        # Add invisible viewport anchor agents at far corners to force the viewer to zoom out
+        # VMAS viewer adapts to agent positions, so we need agents (not landmarks) at the extents
+        if self.show_side_plots:
+            # Compute exact extent needed for side plots (without excessive padding)
+            # We want just enough zoom to see all side plots, not maximum zoom
+            anchors_max_x, anchors_max_y = self._calculate_side_plot_extents()
+            anchors_extent = max(anchors_max_x, anchors_max_y)
+            # Add only a small margin (5-10%) to ensure side plots are fully visible
+            # Don't use side_plot_padding here as that's for world bounds, not viewport
+            anchors_extent *= 1.1  # 10% margin should be enough
+            
+            # Store extent for later use
+            self.viewport_extent = anchors_extent
+            
+            # Four corners to expand the viewer bounds
+            anchor_positions = [
+                (-anchors_extent, -anchors_extent),
+                (-anchors_extent, anchors_extent),
+                (anchors_extent, -anchors_extent),
+                (anchors_extent, anchors_extent),
+            ]
+            
+            self.viewport_anchor_agents = []
+            for idx, (ax, ay) in enumerate(anchor_positions):
+                # Create invisible agent with tiny radius and fully transparent color
+                anchor_agent = Agent(
+                    name=f"viewport_anchor_{idx}",
+                    render_action=False,
+                    collide=False,
+                    shape=Sphere(radius=1e-6),
+                )
+                world.add_agent(anchor_agent)
+                self.viewport_anchor_agents.append(anchor_agent)
+                
+                # Set position for each environment index explicitly
+                pos = torch.tensor([ax, ay], device=device, dtype=torch.float32)
+                for env_idx in range(batch_dim):
+                    anchor_agent.set_pos(pos.unsqueeze(0), batch_index=env_idx)
+        else:
+            self.viewport_anchor_agents = []
+            self.viewport_extent = None
+
         # Per-agent Gaussian structures: locs[agent_idx][gaussian_idx]
         self.locs = [
             [
@@ -167,10 +294,66 @@ class Scenario(BaseScenario):
         
         # Set agent colors to match their topology colormaps
         self._set_agent_colors(world, device)
+        
+        # Initialize outcome history storage (one list per environment)
+        self.outcome_history = [[] for _ in range(batch_dim)]
+        
+        # Initialize velocity storage for ice physics (store previous velocities)
+        # Shape: (batch_dim, n_agents, 2) for (x, y) velocities
+        self.prev_velocities = torch.zeros(
+            (batch_dim, self.n_agents, world.dim_p),
+            device=device,
+            dtype=torch.float32
+        )
+        
+        # Initialize convergence tracking state
+        # Position history: list of lists, one per environment, each containing recent position tensors
+        self.position_history = [[] for _ in range(batch_dim)]
+        # Convergence flags: one per environment
+        self.converged = torch.zeros(batch_dim, device=device, dtype=torch.bool)
+        # Convergence step: step at which equilibrium was reached (-1 if not converged)
+        self.convergence_step = torch.full((batch_dim,), -1, device=device, dtype=torch.long)
+        # Step counter for equilibrium checking
+        self.step_count = 0
+        
+        # Initialize outcome position cache for info method
+        self.outcome_pos_cache = None
+        
+        # Initialize ideal outcome position storage
+        # Shape: (batch_dim, 2) for (x, y) positions
+        self.ideal_outcome_pos = torch.zeros(
+            (batch_dim, world.dim_p),
+            device=device,
+            dtype=torch.float32
+        )
+        
+        # Initialize price of anarchy storage
+        # Shape: (batch_dim,) for distance values
+        self.price_of_anarchy = torch.zeros(
+            (batch_dim,),
+            device=device,
+            dtype=torch.float32
+        )
 
         return world
 
     def reset_world_at(self, env_index: int = None):
+        # Clear outcome history for reset environment(s)
+        if env_index is None:
+            # Reset all environments
+            for env_idx in range(self.world.batch_dim):
+                self.outcome_history[env_idx] = []
+                self.position_history[env_idx] = []
+            self.converged[:] = False
+            self.convergence_step[:] = -1
+            self.step_count = 0
+        else:
+            # Reset specific environment
+            self.outcome_history[env_index] = []
+            self.position_history[env_index] = []
+            self.converged[env_index] = False
+            self.convergence_step[env_index] = -1
+        
         # Generate per-agent Gaussian locations
         for agent_idx in range(self.n_agents):
             for gaussian_idx in range(self.n_gaussians):
@@ -208,7 +391,10 @@ class Scenario(BaseScenario):
             self.max_pdf[env_index] = 0
         self.nomrlize_pdf(env_index=env_index)
 
-        for agent in self.world.agents:
+        # Only reset velocities for the first n_agents (voting agents)
+        # Additional agents (like viewport anchors) are handled separately
+        for agent_idx in range(min(len(self.world.agents), self.n_agents)):
+            agent = self.world.agents[agent_idx]
             agent.set_pos(
                 torch.cat(
                     [
@@ -235,6 +421,29 @@ class Scenario(BaseScenario):
                 ),
                 batch_index=env_index,
             )
+            # Reset velocities for ice physics (only for voting agents)
+            if env_index is None:
+                self.prev_velocities[:, agent_idx, :] = 0.0
+                agent.state.vel[:] = 0.0
+            else:
+                self.prev_velocities[env_index, agent_idx, :] = 0.0
+                agent.state.vel[env_index] = 0.0
+        
+        # Maintain viewport anchor agent positions during reset
+        if hasattr(self, 'viewport_anchor_agents') and self.viewport_anchor_agents and self.viewport_extent is not None:
+            anchor_positions = [
+                (-self.viewport_extent, -self.viewport_extent),
+                (-self.viewport_extent, self.viewport_extent),
+                (self.viewport_extent, -self.viewport_extent),
+                (self.viewport_extent, self.viewport_extent),
+            ]
+            for anchor_agent, (ax, ay) in zip(self.viewport_anchor_agents, anchor_positions):
+                pos = torch.tensor([ax, ay], device=self.world.device, dtype=torch.float32)
+                if env_index is None:
+                    for env_idx in range(self.world.batch_dim):
+                        anchor_agent.set_pos(pos.unsqueeze(0), batch_index=env_idx)
+                else:
+                    anchor_agent.set_pos(pos.unsqueeze(0), batch_index=env_index)
 
     def sample(
         self,
@@ -314,6 +523,174 @@ class Scenario(BaseScenario):
                         ).repeat(self.world.batch_dim, 1)
                         sample = self.sample(pos, agent_index=agent_idx, norm=False)
                         self.max_pdf[:, agent_idx] = torch.maximum(self.max_pdf[:, agent_idx], sample)
+
+    def _calculate_side_plot_extents(self):
+        """
+        Calculate the maximum extents needed to accommodate all side plots.
+        This matches the positioning logic in extra_render() to ensure world bounds
+        are set correctly.
+        
+        Returns:
+            tuple: (max_x_extent, max_y_extent) - maximum extent needed in each direction
+        """
+        if not self.show_side_plots:
+            return 0.0, 0.0
+        
+        # Calculate side plot dimensions (matching extra_render logic)
+        side_plot_dim = self.side_plot_size * max(self.xdim, self.ydim)
+        side_plot_half_dim = side_plot_dim / 2
+        
+        # Calculate positions for side plots (matching extra_render logic)
+        positions = []
+        if self.n_agents >= 1:
+            # Top: center at main_plot_top_edge + border_width + half_side_plot_size
+            positions.append((0, self.ydim + self.border_width + side_plot_half_dim))
+        if self.n_agents >= 2:
+            # Right: center at main_plot_right_edge + border_width + half_side_plot_size
+            positions.append((self.xdim + self.border_width + side_plot_half_dim, 0))
+        if self.n_agents >= 3:
+            # Bottom: center at main_plot_bottom_edge - border_width - half_side_plot_size
+            positions.append((0, -self.ydim - self.border_width - side_plot_half_dim))
+        if self.n_agents >= 4:
+            # Left: center at main_plot_left_edge - border_width - half_side_plot_size
+            positions.append((-self.xdim - self.border_width - side_plot_half_dim, 0))
+        # For more agents, arrange in a grid pattern around corners
+        if self.n_agents > 4:
+            import math
+            # Arrange remaining agents in a grid pattern
+            remaining = self.n_agents - 4
+            cols = math.ceil(math.sqrt(remaining))
+            rows = math.ceil(remaining / cols)
+            # Grid extends from edges of main plot + border + side plots
+            spacing_x = (2 * self.xdim + 2 * self.border_width + 2 * side_plot_half_dim) / (cols + 1)
+            spacing_y = (2 * self.ydim + 2 * self.border_width + 2 * side_plot_half_dim) / (rows + 1)
+            start_x = -self.xdim - self.border_width - side_plot_half_dim
+            start_y = self.ydim + self.border_width + side_plot_half_dim
+            for i in range(4, self.n_agents):
+                col = (i - 4) % cols
+                row = (i - 4) // cols
+                x = start_x + (col + 1) * spacing_x
+                y = start_y - (row + 1) * spacing_y
+                positions.append((x, y))
+        
+        # Calculate maximum extent needed
+        # For each position, we need to account for the side plot half-dimension in all directions
+        # The extent is the distance from center (0,0) to the furthest edge of any side plot
+        max_x_extent = 0.0
+        max_y_extent = 0.0
+        
+        for x_pos, y_pos in positions:
+            # Calculate the furthest extent in each direction from center
+            # For a side plot centered at (x_pos, y_pos), the furthest edge is at:
+            # x: abs(x_pos) + side_plot_half_dim
+            # y: abs(y_pos) + side_plot_half_dim
+            x_extent = abs(x_pos) + side_plot_half_dim
+            y_extent = abs(y_pos) + side_plot_half_dim
+            
+            # Update maximum extents
+            max_x_extent = max(max_x_extent, x_extent)
+            max_y_extent = max(max_y_extent, y_extent)
+        
+        # Ensure we also account for the main plot area itself
+        # The main plot extends from -xdim to +xdim, so we need at least xdim
+        max_x_extent = max(max_x_extent, self.xdim)
+        max_y_extent = max(max_y_extent, self.ydim)
+        
+        return max_x_extent, max_y_extent
+
+    def _apply_ice_physics(self):
+        """
+        Apply mini rockets physics to all agents - smooth dancing particles with continuous thrust.
+        This method modifies agent velocities to simulate rocket-like momentum, minimal damping, 
+        and smooth acceleration. Actions act as continuous thrust that builds momentum over time.
+        
+        Note: This is called in the reward method after VMAS has already updated positions
+        based on actions. We need to:
+        1. Compute what the velocity should be with rocket physics (thrust accumulation)
+        2. Adjust positions to account for the difference between action velocity and rocket physics velocity
+        3. Update velocities for the next step
+        """
+        if not self.ice_physics_enabled:
+            # Still update prev_velocities to track state (only for voting agents)
+            for agent_idx in range(min(len(self.world.agents), self.n_agents)):
+                agent = self.world.agents[agent_idx]
+                self.prev_velocities[:, agent_idx, :] = agent.state.vel.clone()
+            return
+        
+        # Only apply physics to the first n_agents (voting agents)
+        # Additional agents (like viewport anchors) don't use physics
+        for agent_idx in range(min(len(self.world.agents), self.n_agents)):
+            agent = self.world.agents[agent_idx]
+            # Get current velocity (set by VMAS from actions)
+            # This represents the action/impulse that was applied
+            action_impulse = agent.state.vel.clone()  # Shape: (batch_dim, 2)
+            
+            # Get previous velocity (from last step, before ice physics was applied)
+            prev_vel = self.prev_velocities[:, agent_idx, :]  # Shape: (batch_dim, 2)
+            
+            # Apply ice physics to compute new velocity:
+            # 1. Actions add impulse to previous velocity (momentum/inertia)
+            #    The action_impulse from VMAS represents the desired velocity change
+            #    We add it to the previous velocity scaled by impulse_strength
+            new_vel = prev_vel + action_impulse * self.impulse_strength
+            
+            # 2. Apply damping (friction) to reduce velocity over time
+            new_vel = new_vel * self.damping_coefficient
+            
+            # 3. Apply restoration force (pulls velocity toward zero for stability)
+            #    This creates a "centering" effect that helps agents stabilize
+            restoration_force = -new_vel * self.restoration_strength
+            new_vel = new_vel + restoration_force
+            
+            # 4. Apply maximum velocity limit if specified
+            if self.max_velocity is not None:
+                vel_magnitude = torch.linalg.vector_norm(new_vel, dim=-1, keepdim=True)
+                # Clamp magnitude while preserving direction
+                vel_magnitude_clamped = torch.clamp(vel_magnitude, max=self.max_velocity)
+                # Avoid division by zero
+                vel_magnitude = torch.clamp(vel_magnitude, min=1e-8)
+                new_vel = new_vel * (vel_magnitude_clamped / vel_magnitude)
+            
+            # Adjust position to account for ice physics
+            # VMAS updated position with: pos_new = pos_old + action_impulse
+            # With ice physics, it should be: pos_new = pos_old + new_vel
+            # So we need to adjust: pos_adjusted = pos_current - action_impulse + new_vel
+            # Which simplifies to: pos_adjusted = pos_current + (new_vel - action_impulse)
+            pos_adjustment = new_vel - action_impulse
+            adjusted_pos = agent.state.pos + pos_adjustment
+            
+            # Clamp positions to main plot arena bounds (not world bounds which include side plots)
+            # Account for agent radius to keep agents fully within the arena
+            max_x = self.xdim - self.agent_radius
+            max_y = self.ydim - self.agent_radius
+            
+            # Check if position would go out of bounds before clamping
+            would_hit_x_min = adjusted_pos[:, X] < -max_x
+            would_hit_x_max = adjusted_pos[:, X] > max_x
+            would_hit_y_min = adjusted_pos[:, Y] < -max_y
+            would_hit_y_max = adjusted_pos[:, Y] > max_y
+            
+            # Apply bounce effect when hitting boundaries (reverse and dampen velocity)
+            # Use gentler bounce for smoother zero-gravity feel
+            if would_hit_x_min.any() or would_hit_x_max.any():
+                hit_x = would_hit_x_min | would_hit_x_max
+                new_vel[hit_x, X] *= -0.3  # Reverse and dampen X velocity (gentler bounce)
+            if would_hit_y_min.any() or would_hit_y_max.any():
+                hit_y = would_hit_y_min | would_hit_y_max
+                new_vel[hit_y, Y] *= -0.3  # Reverse and dampen Y velocity (gentler bounce)
+            
+            # Now clamp positions to keep agents within bounds
+            adjusted_pos[:, X].clamp_(-max_x, max_x)
+            adjusted_pos[:, Y].clamp_(-max_y, max_y)
+            
+            # Directly modify position tensor (set_pos requires batch_index which we don't need here)
+            agent.state.pos[:] = adjusted_pos
+            
+            # Update agent velocity (will be used in next step)
+            agent.state.vel[:] = new_vel
+            
+            # Store current velocity as previous for next step
+            self.prev_velocities[:, agent_idx, :] = new_vel.clone()
 
     def _compute_outcome_pos(self, agent_positions: Tensor) -> Tensor:
         """
@@ -400,26 +777,562 @@ class Scenario(BaseScenario):
             # Fallback to mean (should not reach here due to validation)
             return agent_positions.mean(dim=0)
 
+    def _compute_outcome_gradient(self, outcome_pos: Tensor, agent_index: int) -> Tensor:
+        """
+        Compute gradient of agent's preference function at the outcome position.
+        This indicates the direction the agent wants the outcome to move.
+        
+        Args:
+            outcome_pos: Outcome position tensor of shape (batch_dim, 2)
+            agent_index: Index of the agent whose preference gradient to compute
+            
+        Returns:
+            Gradient tensor of shape (batch_dim, 2)
+        """
+        # Use finite differences to compute gradient
+        epsilon = 1e-4
+        device = outcome_pos.device
+        
+        # Compute gradient in X direction
+        outcome_pos_x_plus = outcome_pos.clone()
+        outcome_pos_x_plus[:, X] += epsilon
+        outcome_pos_x_minus = outcome_pos.clone()
+        outcome_pos_x_minus[:, X] -= epsilon
+        
+        value_x_plus = self.sample(outcome_pos_x_plus, agent_index=agent_index, norm=self.norm)
+        value_x_minus = self.sample(outcome_pos_x_minus, agent_index=agent_index, norm=self.norm)
+        grad_x = (value_x_plus - value_x_minus) / (2 * epsilon)
+        
+        # Compute gradient in Y direction
+        outcome_pos_y_plus = outcome_pos.clone()
+        outcome_pos_y_plus[:, Y] += epsilon
+        outcome_pos_y_minus = outcome_pos.clone()
+        outcome_pos_y_minus[:, Y] -= epsilon
+        
+        value_y_plus = self.sample(outcome_pos_y_plus, agent_index=agent_index, norm=self.norm)
+        value_y_minus = self.sample(outcome_pos_y_minus, agent_index=agent_index, norm=self.norm)
+        grad_y = (value_y_plus - value_y_minus) / (2 * epsilon)
+        
+        # Stack gradients
+        gradient = torch.stack([grad_x, grad_y], dim=-1)  # Shape: (batch_dim, 2)
+        return gradient
+
+    def _compute_position_sensitivity(self, agent_positions: Tensor, agent_index: int) -> Tensor:
+        """
+        Estimate how much the aggregate outcome changes when an agent moves.
+        This is the derivative of outcome position with respect to agent position.
+        
+        Args:
+            agent_positions: Stacked agent positions tensor of shape (n_agents, batch_dim, 2)
+            agent_index: Index of the agent whose movement sensitivity to compute
+            
+        Returns:
+            Sensitivity tensor of shape (batch_dim, 2, 2) - Jacobian matrix
+            sensitivity[b, i, j] = d(outcome[b, i]) / d(agent_pos[agent_index, b, j])
+        """
+        epsilon = 1e-4
+        device = agent_positions.device
+        
+        # Current outcome
+        current_outcome = self._compute_outcome_pos(agent_positions)  # Shape: (batch_dim, 2)
+        
+        # Compute sensitivity by perturbing agent position in each direction
+        sensitivity = torch.zeros(
+            (agent_positions.shape[1], 2, 2),
+            device=device,
+            dtype=torch.float32
+        )
+        
+        for dim in range(2):
+            # Perturb agent position in dimension dim
+            perturbed_positions = agent_positions.clone()
+            perturbed_positions[agent_index, :, dim] += epsilon
+            
+            # Compute new outcome
+            perturbed_outcome = self._compute_outcome_pos(perturbed_positions)  # Shape: (batch_dim, 2)
+            
+            # Compute derivative: d(outcome) / d(agent_pos[dim])
+            sensitivity[:, :, dim] = (perturbed_outcome - current_outcome) / epsilon
+        
+        return sensitivity
+
+    def _check_equilibrium(self, agent_positions: Tensor, outcome_pos: Tensor) -> Tensor:
+        """
+        Check if agents are at Nash equilibrium (best-response positions).
+        
+        At equilibrium, no agent can improve their reward by moving. This means:
+        - The gradient of each agent's preference at the outcome position
+        - Weighted by how much the outcome changes when they move
+        - Should be near zero (no incentive to move)
+        
+        Args:
+            agent_positions: Stacked agent positions tensor of shape (n_agents, batch_dim, 2)
+            outcome_pos: Outcome position tensor of shape (batch_dim, 2)
+            
+        Returns:
+            Boolean tensor of shape (batch_dim,) indicating convergence for each environment
+        """
+        batch_dim = agent_positions.shape[1]
+        device = agent_positions.device
+        
+        # Check position stability first (simple convergence check)
+        position_stable = torch.ones(batch_dim, device=device, dtype=torch.bool)
+        
+        for env_idx in range(batch_dim):
+            if self.converged[env_idx]:
+                # Already converged, skip check
+                continue
+                
+            # Get current positions for this environment
+            current_positions = agent_positions[:, env_idx, :]  # Shape: (n_agents, 2)
+            
+            # Add to history
+            self.position_history[env_idx].append(current_positions.clone().cpu())
+            
+            # Keep only recent history (convergence_window steps)
+            if len(self.position_history[env_idx]) > self.convergence_window:
+                self.position_history[env_idx] = self.position_history[env_idx][-self.convergence_window:]
+            
+            # Check if we have enough history
+            if len(self.position_history[env_idx]) < self.convergence_window:
+                position_stable[env_idx] = False
+                continue
+            
+            # Compute position changes over the window
+            oldest_positions = self.position_history[env_idx][0]
+            newest_positions = self.position_history[env_idx][-1]
+            
+            # Compute maximum position change across all agents
+            position_changes = torch.linalg.vector_norm(
+                newest_positions - oldest_positions, dim=-1
+            )  # Shape: (n_agents,)
+            max_position_change = position_changes.max().item()
+            
+            position_stable[env_idx] = max_position_change < self.convergence_threshold
+        
+        # If positions are stable, check if agents are at best-response positions
+        # (i.e., no agent can improve by moving)
+        best_response_stable = torch.ones(batch_dim, device=device, dtype=torch.bool)
+        
+        for agent_idx in range(self.n_agents):
+            # Compute gradient of agent's preference at outcome position
+            preference_gradient = self._compute_outcome_gradient(outcome_pos, agent_idx)  # Shape: (batch_dim, 2)
+            
+            # Compute how outcome changes when this agent moves
+            sensitivity = self._compute_position_sensitivity(agent_positions, agent_idx)  # Shape: (batch_dim, 2, 2)
+            
+            # The effective gradient for the agent is: sensitivity^T @ preference_gradient
+            # This tells us how much the agent's reward changes when they move
+            # Shape: (batch_dim, 2) = (batch_dim, 2, 2) @ (batch_dim, 2, 1) -> (batch_dim, 2)
+            effective_gradient = torch.bmm(
+                sensitivity,  # (batch_dim, 2, 2)
+                preference_gradient.unsqueeze(-1)  # (batch_dim, 2, 1)
+            ).squeeze(-1)  # (batch_dim, 2)
+            
+            # Compute magnitude of effective gradient
+            gradient_magnitude = torch.linalg.vector_norm(effective_gradient, dim=-1)  # Shape: (batch_dim,)
+            
+            # Agent is at best response if gradient magnitude is small
+            # (they can't significantly improve by moving)
+            agent_stable = gradient_magnitude < self.convergence_threshold
+            
+            # Update best_response_stable: all agents must be stable
+            best_response_stable = best_response_stable & agent_stable
+        
+        # Equilibrium reached if positions are stable AND agents are at best response
+        equilibrium_reached = position_stable & best_response_stable
+        
+        return equilibrium_reached
+
+    def _compute_ideal_outcome(self, agent_positions: Tensor, env_index: int = None) -> Tensor:
+        """
+        Compute ideal outcome position based on agent Gaussian distributions.
+        
+        Args:
+            agent_positions: Stacked agent positions tensor of shape (n_agents, batch_dim, 2)
+            env_index: Optional environment index for single environment computation
+            
+        Returns:
+            Ideal outcome position tensor of shape (batch_dim, 2)
+        """
+        method = self.ideal_outcome_method
+        
+        if method == "centroid":
+            return agent_positions.mean(dim=0)
+        
+        elif method == "median":
+            return agent_positions.median(dim=0)[0]
+        
+        elif method == "geometric_median":
+            # Use existing geometric median implementation
+            outcome_pos = agent_positions.mean(dim=0)  # Shape: (batch_dim, 2)
+            max_iterations = 50
+            tolerance = 1e-6
+            epsilon = 1e-8
+            
+            for _ in range(max_iterations):
+                diff = agent_positions - outcome_pos.unsqueeze(0)  # (n_agents, batch_dim, 2)
+                distances = torch.linalg.vector_norm(diff, dim=-1)  # (n_agents, batch_dim)
+                distances = torch.clamp(distances, min=epsilon)
+                weights = 1.0 / distances  # (n_agents, batch_dim)
+                weighted_sum = (agent_positions * weights.unsqueeze(-1)).sum(dim=0)  # (batch_dim, 2)
+                weight_sum = weights.sum(dim=0, keepdim=True)  # (1, batch_dim)
+                new_outcome_pos = weighted_sum / weight_sum  # (batch_dim, 2)
+                change = torch.linalg.vector_norm(new_outcome_pos - outcome_pos, dim=-1)  # (batch_dim,)
+                if (change < tolerance).all():
+                    break
+                outcome_pos = new_outcome_pos
+            return outcome_pos
+        
+        elif method == "maximin":
+            # Grid search to find point maximizing minimum utility across all agents
+            # Sample points on a grid and find the one with highest minimum utility
+            grid_resolution = 50
+            xpoints = torch.linspace(-self.xdim, self.xdim, grid_resolution, device=self.world.device)
+            ypoints = torch.linspace(-self.ydim, self.ydim, grid_resolution, device=self.world.device)
+            
+            best_pos = agent_positions.mean(dim=0)  # Initialize with centroid
+            best_min_utility = torch.full((self.world.batch_dim,), float('-inf'), device=self.world.device)
+            
+            for x in xpoints:
+                for y in ypoints:
+                    test_pos = torch.stack([x, y], dim=-1).unsqueeze(0).expand(self.world.batch_dim, -1)  # (batch_dim, 2)
+                    # Compute utility for each agent at this position
+                    utilities = []
+                    for agent_idx in range(self.n_agents):
+                        utility = self.sample(test_pos, agent_index=agent_idx, norm=self.norm)  # (batch_dim,)
+                        utilities.append(utility)
+                    utilities = torch.stack(utilities, dim=0)  # (n_agents, batch_dim)
+                    min_utility = utilities.min(dim=0)[0]  # (batch_dim,)
+                    # Update best position where min_utility is better
+                    better_mask = min_utility > best_min_utility
+                    if better_mask.any():
+                        best_pos[better_mask] = test_pos[better_mask]
+                        best_min_utility[better_mask] = min_utility[better_mask]
+            
+            return best_pos
+        
+        elif method == "minimax_distance":
+            # Point minimizing maximum distance to any agent's preferred region (Gaussian centers)
+            # Find point that minimizes the maximum distance to any Gaussian center
+            # Collect all Gaussian centers
+            all_centers = []
+            for agent_idx in range(self.n_agents):
+                for gaussian_idx in range(self.n_gaussians):
+                    if env_index is not None:
+                        center = self.locs[agent_idx][gaussian_idx][env_index:env_index+1]  # (1, 2)
+                    else:
+                        center = self.locs[agent_idx][gaussian_idx]  # (batch_dim, 2)
+                    all_centers.append(center)
+            
+            if not all_centers:
+                return agent_positions.mean(dim=0)
+            
+            # Stack all centers: (n_centers, batch_dim, 2)
+            centers = torch.stack(all_centers, dim=0)  # (n_centers, batch_dim, 2)
+            
+            # Use geometric median of centers as starting point
+            ideal_pos = centers.mean(dim=0)  # (batch_dim, 2)
+            max_iterations = 50
+            tolerance = 1e-6
+            epsilon = 1e-8
+            
+            for _ in range(max_iterations):
+                diff = centers - ideal_pos.unsqueeze(0)  # (n_centers, batch_dim, 2)
+                distances = torch.linalg.vector_norm(diff, dim=-1)  # (n_centers, batch_dim)
+                max_distances = distances.max(dim=0)[0]  # (batch_dim,) - maximum distance to any center
+                
+                # Find point that minimizes maximum distance using gradient descent-like approach
+                # Weight by inverse of distance (closer centers get more weight)
+                distances = torch.clamp(distances, min=epsilon)
+                weights = 1.0 / distances  # (n_centers, batch_dim)
+                weighted_sum = (centers * weights.unsqueeze(-1)).sum(dim=0)  # (batch_dim, 2)
+                weight_sum = weights.sum(dim=0, keepdim=True)  # (1, batch_dim)
+                new_ideal_pos = weighted_sum / weight_sum  # (batch_dim, 2)
+                
+                change = torch.linalg.vector_norm(new_ideal_pos - ideal_pos, dim=-1)  # (batch_dim,)
+                if (change < tolerance).all():
+                    break
+                ideal_pos = new_ideal_pos
+            
+            return ideal_pos
+        
+        elif method == "minimax_regret":
+            # Point minimizing maximum regret (difference from each agent's ideal)
+            # First find each agent's ideal point (peak of their utility function)
+            grid_resolution = 30
+            xpoints = torch.linspace(-self.xdim, self.xdim, grid_resolution, device=self.world.device)
+            ypoints = torch.linspace(-self.ydim, self.ydim, grid_resolution, device=self.world.device)
+            
+            agent_ideals = []
+            for agent_idx in range(self.n_agents):
+                best_pos = agent_positions[agent_idx]  # Initialize with agent position
+                best_utility = torch.full((self.world.batch_dim,), float('-inf'), device=self.world.device)
+                
+                for x in xpoints:
+                    for y in ypoints:
+                        test_pos = torch.stack([x, y], dim=-1).unsqueeze(0).expand(self.world.batch_dim, -1)
+                        utility = self.sample(test_pos, agent_index=agent_idx, norm=self.norm)
+                        better_mask = utility > best_utility
+                        if better_mask.any():
+                            best_pos[better_mask] = test_pos[better_mask]
+                            best_utility[better_mask] = utility[better_mask]
+                agent_ideals.append(best_pos)
+            
+            agent_ideals = torch.stack(agent_ideals, dim=0)  # (n_agents, batch_dim, 2)
+            
+            # Find point that minimizes maximum distance to any agent's ideal
+            ideal_pos = agent_ideals.mean(dim=0)  # Initialize with mean of ideals
+            max_iterations = 50
+            tolerance = 1e-6
+            epsilon = 1e-8
+            
+            for _ in range(max_iterations):
+                diff = agent_ideals - ideal_pos.unsqueeze(0)  # (n_agents, batch_dim, 2)
+                distances = torch.linalg.vector_norm(diff, dim=-1)  # (n_agents, batch_dim)
+                max_distances = distances.max(dim=0)[0]  # (batch_dim,)
+                
+                distances = torch.clamp(distances, min=epsilon)
+                weights = 1.0 / distances
+                weighted_sum = (agent_ideals * weights.unsqueeze(-1)).sum(dim=0)
+                weight_sum = weights.sum(dim=0, keepdim=True)
+                new_ideal_pos = weighted_sum / weight_sum
+                
+                change = torch.linalg.vector_norm(new_ideal_pos - ideal_pos, dim=-1)
+                if (change < tolerance).all():
+                    break
+                ideal_pos = new_ideal_pos
+            
+            return ideal_pos
+        
+        elif method == "social_welfare":
+            # Point maximizing sum of utilities across all agents
+            grid_resolution = 50
+            xpoints = torch.linspace(-self.xdim, self.xdim, grid_resolution, device=self.world.device)
+            ypoints = torch.linspace(-self.ydim, self.ydim, grid_resolution, device=self.world.device)
+            
+            best_pos = agent_positions.mean(dim=0)
+            best_total_utility = torch.full((self.world.batch_dim,), float('-inf'), device=self.world.device)
+            
+            for x in xpoints:
+                for y in ypoints:
+                    test_pos = torch.stack([x, y], dim=-1).unsqueeze(0).expand(self.world.batch_dim, -1)
+                    utilities = []
+                    for agent_idx in range(self.n_agents):
+                        utility = self.sample(test_pos, agent_index=agent_idx, norm=self.norm)
+                        utilities.append(utility)
+                    utilities = torch.stack(utilities, dim=0)  # (n_agents, batch_dim)
+                    total_utility = utilities.sum(dim=0)  # (batch_dim,)
+                    better_mask = total_utility > best_total_utility
+                    if better_mask.any():
+                        best_pos[better_mask] = test_pos[better_mask]
+                        best_total_utility[better_mask] = total_utility[better_mask]
+            
+            return best_pos
+        
+        elif method == "nash":
+            # Nash equilibrium: iterative best response
+            # Start with centroid and iteratively improve
+            ideal_pos = agent_positions.mean(dim=0)  # (batch_dim, 2)
+            max_iterations = 20
+            tolerance = 1e-4
+            
+            for iteration in range(max_iterations):
+                # For each agent, find their best response to current ideal_pos
+                best_responses = []
+                grid_resolution = 30
+                xpoints = torch.linspace(-self.xdim, self.xdim, grid_resolution, device=self.world.device)
+                ypoints = torch.linspace(-self.ydim, self.ydim, grid_resolution, device=self.world.device)
+                
+                for agent_idx in range(self.n_agents):
+                    best_response = ideal_pos.clone()
+                    best_utility = torch.full((self.world.batch_dim,), float('-inf'), device=self.world.device)
+                    
+                    for x in xpoints:
+                        for y in ypoints:
+                            test_pos = torch.stack([x, y], dim=-1).unsqueeze(0).expand(self.world.batch_dim, -1)
+                            utility = self.sample(test_pos, agent_index=agent_idx, norm=self.norm)
+                            better_mask = utility > best_utility
+                            if better_mask.any():
+                                best_response[better_mask] = test_pos[better_mask]
+                                best_utility[better_mask] = utility[better_mask]
+                    best_responses.append(best_response)
+                
+                # Update ideal_pos as mean of best responses
+                best_responses = torch.stack(best_responses, dim=0)  # (n_agents, batch_dim, 2)
+                new_ideal_pos = best_responses.mean(dim=0)  # (batch_dim, 2)
+                
+                change = torch.linalg.vector_norm(new_ideal_pos - ideal_pos, dim=-1)
+                if (change < tolerance).all():
+                    break
+                ideal_pos = new_ideal_pos
+            
+            return ideal_pos
+        
+        else:
+            # Fallback to centroid
+            return agent_positions.mean(dim=0)
+
+    def _compute_distance(self, pos1: Tensor, pos2: Tensor, env_index: int = None) -> Tensor:
+        """
+        Compute distance between two positions using the specified distance method.
+        
+        Args:
+            pos1: First position tensor of shape (batch_dim, 2)
+            pos2: Second position tensor of shape (batch_dim, 2)
+            env_index: Optional environment index for single environment computation
+            
+        Returns:
+            Distance tensor of shape (batch_dim,)
+        """
+        method = self.distance_method
+        
+        if method == "euclidean":
+            # L2 norm
+            diff = pos1 - pos2  # (batch_dim, 2)
+            return torch.linalg.vector_norm(diff, dim=-1)  # (batch_dim,)
+        
+        elif method == "manhattan":
+            # L1 norm (sum of absolute differences)
+            diff = pos1 - pos2  # (batch_dim, 2)
+            return torch.abs(diff).sum(dim=-1)  # (batch_dim,)
+        
+        elif method == "chebyshev":
+            # L∞ norm (max of absolute differences)
+            diff = pos1 - pos2  # (batch_dim, 2)
+            return torch.abs(diff).max(dim=-1)[0]  # (batch_dim,)
+        
+        elif method == "minkowski":
+            # Lp norm with configurable p parameter
+            diff = pos1 - pos2  # (batch_dim, 2)
+            p = self.minkowski_p
+            return (torch.abs(diff) ** p).sum(dim=-1) ** (1.0 / p)  # (batch_dim,)
+        
+        elif method == "weighted_euclidean":
+            # Weighted Euclidean distance by agent utility preferences
+            # Compute weights based on utility at each position
+            diff = pos1 - pos2  # (batch_dim, 2)
+            
+            # Compute average utility at both positions across all agents
+            utility1 = torch.zeros((self.world.batch_dim,), device=self.world.device, dtype=torch.float32)
+            utility2 = torch.zeros((self.world.batch_dim,), device=self.world.device, dtype=torch.float32)
+            
+            for agent_idx in range(self.n_agents):
+                util1 = self.sample(pos1, agent_index=agent_idx, norm=self.norm)  # (batch_dim,)
+                util2 = self.sample(pos2, agent_index=agent_idx, norm=self.norm)  # (batch_dim,)
+                utility1 += util1
+                utility2 += util2
+            
+            utility1 = utility1 / self.n_agents  # Average utility
+            utility2 = utility2 / self.n_agents
+            
+            # Weight by inverse of average utility (higher utility = lower weight, so distance matters less)
+            # Add small epsilon to avoid division by zero
+            epsilon = 1e-8
+            weight1 = 1.0 / (utility1 + epsilon)  # (batch_dim,)
+            weight2 = 1.0 / (utility2 + epsilon)  # (batch_dim,)
+            avg_weight = (weight1 + weight2) / 2.0  # (batch_dim,)
+            
+            # Weighted Euclidean distance
+            weighted_diff = diff * avg_weight.unsqueeze(-1)  # (batch_dim, 2)
+            return torch.linalg.vector_norm(weighted_diff, dim=-1)  # (batch_dim,)
+        
+        else:
+            # Fallback to Euclidean
+            diff = pos1 - pos2
+            return torch.linalg.vector_norm(diff, dim=-1)
+
     def reward(self, agent: Agent) -> Tensor:
         is_first = self.world.agents.index(agent) == 0
         if is_first:
+            # Apply ice physics before computing rewards
+            # This modifies velocities and positions to simulate ice-like movement
+            self._apply_ice_physics()
+            
             # Compute aggregate outcome point using specified aggregation method
-            agent_positions = torch.stack([a.state.pos for a in self.world.agents], dim=0)
+            # Only use voting agents (first n_agents), not viewport anchor agents
+            agent_positions = torch.stack([self.world.agents[i].state.pos for i in range(self.n_agents)], dim=0)
             outcome_pos = self._compute_outcome_pos(agent_positions)  # Shape: (batch_dim, 2)
             
+            # Cache outcome position for info method
+            self.outcome_pos_cache = outcome_pos.clone()
+            
+            # Compute ideal outcome based on agent preferences
+            ideal_outcome_pos = self._compute_ideal_outcome(agent_positions)  # Shape: (batch_dim, 2)
+            self.ideal_outcome_pos = ideal_outcome_pos
+            
+            # Compute price of anarchy (distance between current and ideal outcome)
+            price_of_anarchy = self._compute_distance(outcome_pos, ideal_outcome_pos)  # Shape: (batch_dim,)
+            self.price_of_anarchy = price_of_anarchy
+            
+            # Store outcome position in history for each environment
+            for env_idx in range(self.world.batch_dim):
+                outcome_pos_env = outcome_pos[env_idx].cpu().clone()  # Shape: (2,)
+                self.outcome_history[env_idx].append(outcome_pos_env)
+                
+                # Limit history length if specified
+                if self.outcome_path_max_length is not None:
+                    if len(self.outcome_history[env_idx]) > self.outcome_path_max_length:
+                        self.outcome_history[env_idx] = self.outcome_history[env_idx][-self.outcome_path_max_length:]
+            
             # Sample each agent's topology at the common outcome point
-            for agent_idx, a in enumerate(self.world.agents):
+            # Only process voting agents (first n_agents), not viewport anchor agents
+            for agent_idx in range(min(len(self.world.agents), self.n_agents)):
+                a = self.world.agents[agent_idx]
                 a.sample = self.sample(
                     outcome_pos, agent_index=agent_idx, norm=self.norm
                 )
-            self.sampling_rew = torch.stack(
-                [a.sample for a in self.world.agents], dim=-1
-            ).sum(-1)
+            
+            # Utilities per agent at the current outcome
+            # Only include voting agents in the stack
+            utils = torch.stack(
+                [self.world.agents[i].sample for i in range(self.n_agents)],
+                dim=-1,  # (batch_dim, n_agents)
+            )
 
+            # Maximin-aligned team reward (soft-min; tau small => closer to hard min)
+            tau = 0.1
+            team_rew = -torch.logsumexp(-utils / tau, dim=-1) * tau  # shape: (batch_dim,)
+            self.sampling_rew = team_rew
+            
+            # Check for Nash equilibrium convergence at specified intervals
+            self.step_count += 1
+            if self.step_count % self.equilibrium_check_interval == 0:
+                equilibrium_reached = self._check_equilibrium(agent_positions, outcome_pos)
+                
+                # Update convergence state for environments that just converged
+                for env_idx in range(self.world.batch_dim):
+                    if equilibrium_reached[env_idx] and not self.converged[env_idx]:
+                        self.converged[env_idx] = True
+                        self.convergence_step[env_idx] = self.step_count
+
+        # Handle viewport anchor agents (they don't have samples)
+        agent_index = self.world.agents.index(agent)
+        if agent_index >= self.n_agents:
+            # Return zero reward for viewport anchor agents
+            return torch.zeros(
+                self.world.batch_dim,
+                device=self.world.device,
+                dtype=torch.float32
+            )
+        
         return self.sampling_rew if self.shared_rew else agent.sample
 
     def observation(self, agent: Agent) -> Tensor:
         agent_index = self.world.agents.index(agent)
+        
+        # Check if this is a voting agent (has sensors) or a viewport anchor agent (no sensors)
+        # Viewport anchor agents don't need observations, but VMAS calls observation on all agents
+        if agent_index >= self.n_agents or not agent.sensors or len(agent.sensors) == 0:
+            # Return a dummy observation for non-voting agents (viewport anchors)
+            # Shape should match voting agent observations: pos(2) + vel(2) + lidar(12) + samples(8) = 24
+            dummy_obs = torch.zeros(
+                (self.world.batch_dim, 24),
+                device=self.world.device,
+                dtype=torch.float32
+            )
+            return dummy_obs
+        
         observations = [
             agent.state.pos,
             agent.state.vel,
@@ -453,7 +1366,79 @@ class Scenario(BaseScenario):
         )
 
     def info(self, agent: Agent) -> Dict[str, Tensor]:
-        return {"agent_sample": agent.sample}
+        agent_index = self.world.agents.index(agent)
+        
+        # Check if this is a voting agent or a viewport anchor agent
+        # Viewport anchor agents don't have samples or need info
+        if agent_index >= self.n_agents:
+            # Return minimal info for viewport anchor agents
+            return {
+                "agent_sample": torch.zeros(
+                    self.world.batch_dim,
+                    device=self.world.device,
+                    dtype=torch.float32
+                ),
+                "converged": self.converged,
+                "convergence_step": self.convergence_step,
+                "position_change": torch.zeros(
+                    self.world.batch_dim,
+                    device=self.world.device,
+                    dtype=torch.float32
+                ),
+                "gradient_magnitude": torch.zeros(
+                    self.world.batch_dim,
+                    device=self.world.device,
+                    dtype=torch.float32
+                ),
+            }
+        
+        info_dict = {
+            "agent_sample": agent.sample,
+            "converged": self.converged,
+            "convergence_step": self.convergence_step,
+        }
+        
+        # Compute position changes and gradient magnitudes for analysis
+        if len(self.position_history) > 0:
+            position_changes = []
+            gradient_magnitudes = []
+            
+            for env_idx in range(self.world.batch_dim):
+                if len(self.position_history[env_idx]) >= 2:
+                    # Compute recent position change
+                    recent_positions = self.position_history[env_idx][-1]
+                    prev_positions = self.position_history[env_idx][-2]
+                    change = torch.linalg.vector_norm(
+                        recent_positions - prev_positions, dim=-1
+                    )
+                    position_changes.append(change[agent_index].item() if agent_index < len(change) else 0.0)
+                else:
+                    position_changes.append(0.0)
+                
+                # Compute gradient magnitude if we have outcome position
+                if self.outcome_pos_cache is not None and env_idx < self.outcome_pos_cache.shape[0]:
+                    outcome_pos = self.outcome_pos_cache[env_idx:env_idx+1]
+                    preference_gradient = self._compute_outcome_gradient(outcome_pos, agent_index)
+                    gradient_magnitude = torch.linalg.vector_norm(preference_gradient, dim=-1).item()
+                    gradient_magnitudes.append(gradient_magnitude)
+                else:
+                    gradient_magnitudes.append(0.0)
+            
+            info_dict["position_change"] = torch.tensor(
+                position_changes, device=self.world.device, dtype=torch.float32
+            )
+            info_dict["gradient_magnitude"] = torch.tensor(
+                gradient_magnitudes, device=self.world.device, dtype=torch.float32
+            )
+        else:
+            info_dict["position_change"] = torch.zeros(
+                self.world.batch_dim, device=self.world.device, dtype=torch.float32
+            )
+            info_dict["gradient_magnitude"] = torch.zeros(
+                self.world.batch_dim, device=self.world.device, dtype=torch.float32
+            )
+        
+        return info_dict
 
     def density_for_plot(self, env_index):
         def f(x):
@@ -664,6 +1649,185 @@ class Scenario(BaseScenario):
             )
             geoms.append(geom)
 
+        # Add individual agent topology plots around the main map
+        if self.show_side_plots:
+            all_colormaps = self._get_colormaps()
+            # Make side plots square by using the maximum dimension
+            # This ensures they match the square aspect ratio of the main plot
+            side_plot_dim = self.side_plot_size * max(self.xdim, self.ydim)
+            side_plot_range = (side_plot_dim, side_plot_dim)
+            side_plot_half_dim = side_plot_dim / 2
+            
+            # Calculate positions for side plots
+            # Arrange them around the main plot: top, right, bottom, left, etc.
+            # Position centers accounting for border thickness so side plots don't overlap
+            positions = []
+            if self.n_agents >= 1:
+                # Top: center at main_plot_top_edge + border_width + half_side_plot_size
+                positions.append((0, self.ydim + self.border_width + side_plot_half_dim))
+            if self.n_agents >= 2:
+                # Right: center at main_plot_right_edge + border_width + half_side_plot_size
+                positions.append((self.xdim + self.border_width + side_plot_half_dim, 0))
+            if self.n_agents >= 3:
+                # Bottom: center at main_plot_bottom_edge - border_width - half_side_plot_size
+                positions.append((0, -self.ydim - self.border_width - side_plot_half_dim))
+            if self.n_agents >= 4:
+                # Left: center at main_plot_left_edge - border_width - half_side_plot_size
+                positions.append((-self.xdim - self.border_width - side_plot_half_dim, 0))
+            # For more agents, arrange in a grid pattern around corners
+            if self.n_agents > 4:
+                import math
+                # Arrange remaining agents in a grid pattern
+                remaining = self.n_agents - 4
+                cols = math.ceil(math.sqrt(remaining))
+                rows = math.ceil(remaining / cols)
+                # Grid extends from edges of main plot + border + side plots
+                spacing_x = (2 * self.xdim + 2 * self.border_width + 2 * side_plot_half_dim) / (cols + 1)
+                spacing_y = (2 * self.ydim + 2 * self.border_width + 2 * side_plot_half_dim) / (rows + 1)
+                start_x = -self.xdim - self.border_width - side_plot_half_dim
+                start_y = self.ydim + self.border_width + side_plot_half_dim
+                for i in range(4, self.n_agents):
+                    col = (i - 4) % cols
+                    row = (i - 4) // cols
+                    x = start_x + (col + 1) * spacing_x
+                    y = start_y - (row + 1) * spacing_y
+                    positions.append((x, y))
+            
+            for agent_idx in range(self.n_agents):
+                if agent_idx >= len(positions):
+                    break
+                
+                # Get agent's colormap
+                cmap = all_colormaps[agent_idx % len(all_colormaps)]
+                
+                # Create a function that samples this agent's topology
+                # The function receives coordinates in the side plot's coordinate system
+                # and needs to map them to the main plot's coordinate system
+                # Use default parameter to capture agent_idx by value in closure
+                def make_agent_density_func(agent_idx):
+                    def f(x, idx=agent_idx):
+                        # x is in side plot coordinates (smaller range)
+                        # Convert to main plot coordinates by scaling
+                        x_tensor = torch.tensor(x, dtype=torch.float32, device=self.world.device)
+                        # Scale from side plot range to main plot range
+                        # Scale factor: 1 / side_plot_size
+                        scale_factor = 1.0 / self.side_plot_size
+                        x_scaled = x_tensor.clone()
+                        if x_scaled.dim() == 1:
+                            x_scaled[0] *= scale_factor
+                            x_scaled[1] *= scale_factor
+                        else:
+                            x_scaled[..., 0] *= scale_factor
+                            x_scaled[..., 1] *= scale_factor
+                        return self.sample_single_env(
+                            x_scaled,
+                            env_index=env_index,
+                            agent_index=idx,
+                        )
+                    return f
+                
+                # Render the agent's topology with their specific colormap
+                # Since render_function_util doesn't support custom colormaps,
+                # we'll create a custom heatmap using FilledPolygon
+                import numpy as np
+                
+                # Create a grid for the side plot
+                side_x_range = side_plot_range[0]
+                side_y_range = side_plot_range[1]
+                grid_resolution = 25  # Number of grid cells per dimension
+                
+                # Sample the density function at grid points and find min/max for normalization
+                density_func = make_agent_density_func(agent_idx)
+                x_coords = np.linspace(-side_x_range, side_x_range, grid_resolution + 1)
+                y_coords = np.linspace(-side_y_range, side_y_range, grid_resolution + 1)
+                
+                # First pass: sample all values to find min/max for proper normalization
+                density_values = []
+                for i in range(grid_resolution):
+                    for j in range(grid_resolution):
+                        x_center = (x_coords[i] + x_coords[i + 1]) / 2
+                        y_center = (y_coords[j] + y_coords[j + 1]) / 2
+                        density_value = float(density_func([x_center, y_center]))
+                        density_values.append(density_value)
+                
+                if density_values:
+                    min_density = min(density_values)
+                    max_density = max(density_values)
+                    density_range = max_density - min_density if max_density > min_density else 1.0
+                else:
+                    min_density = 0.0
+                    max_density = 1.0
+                    density_range = 1.0
+                
+                # Second pass: create colored rectangles
+                idx = 0
+                for i in range(grid_resolution):
+                    for j in range(grid_resolution):
+                        # Get cell center
+                        x_center = (x_coords[i] + x_coords[i + 1]) / 2
+                        y_center = (y_coords[j] + y_coords[j + 1]) / 2
+                        
+                        # Sample density at center
+                        density_value = density_values[idx]
+                        idx += 1
+                        
+                        # Normalize density to [0, 1] for colormap
+                        density_normalized = (density_value - min_density) / density_range
+                        density_normalized = max(0.0, min(1.0, density_normalized))
+                        
+                        # Get color from colormap
+                        rgba = cmap(density_normalized)
+                        # Apply alpha to the color
+                        color = (rgba[0], rgba[1], rgba[2])
+                        alpha = self.alpha_plot * (rgba[3] if len(rgba) > 3 else 1.0)
+                        
+                        # Create rectangle vertices
+                        x_min = x_coords[i]
+                        x_max = x_coords[i + 1]
+                        y_min = y_coords[j]
+                        y_max = y_coords[j + 1]
+                        
+                        rect_vertices = [
+                            (x_min, y_min),
+                            (x_max, y_min),
+                            (x_max, y_max),
+                            (x_min, y_max),
+                        ]
+                        
+                        # Create filled polygon geometry
+                        try:
+                            from vmas.simulator.rendering import FilledPolygon
+                            poly_geom = FilledPolygon(rect_vertices)
+                        except (ImportError, AttributeError):
+                            # Fallback: try make_polygon or create manually
+                            try:
+                                from vmas.simulator.rendering import make_polygon
+                                poly_geom = make_polygon(rect_vertices)
+                            except (ImportError, AttributeError):
+                                # Last resort: use render_function_util without custom colormap
+                                agent_geom = render_function_util(
+                                    f=make_agent_density_func(agent_idx),
+                                    plot_range=side_plot_range,
+                                    cmap_alpha=self.alpha_plot,
+                                )
+                                xform = rendering.Transform()
+                                agent_geom.add_attr(xform)
+                                xform.set_translation(*positions[agent_idx])
+                                geoms.append(agent_geom)
+                                break
+                        
+                        # Set color (FilledPolygon doesn't support set_alpha, so we apply alpha to color if possible)
+                        poly_geom.set_color(*color)
+                        # Try to set alpha if the method exists, otherwise skip
+                        if hasattr(poly_geom, 'set_alpha'):
+                            poly_geom.set_alpha(alpha)
+                        
+                        # Add transform for positioning
+                        poly_xform = rendering.Transform()
+                        poly_geom.add_attr(poly_xform)
+                        poly_xform.set_translation(*positions[agent_idx])
+                        geoms.append(poly_geom)
+
         # Communication lines
         for i, agent1 in enumerate(self.world.agents):
             for j, agent2 in enumerate(self.world.agents):
@@ -684,42 +1848,102 @@ class Scenario(BaseScenario):
                     line.set_color(*color)
                     geoms.append(line)
 
-        # Perimeter
-        for i in range(4):
-            geom = Line(
-                length=2
-                * ((self.ydim if i % 2 == 0 else self.xdim) - self.agent_radius)
-                + self.agent_radius * 2
-            ).get_geometry()
-            xform = rendering.Transform()
-            geom.add_attr(xform)
+        # Perimeter (removed - using spacing instead of border)
 
-            xform.set_translation(
-                (
-                    0.0
-                    if i % 2
-                    else (
-                        self.x_semidim + self.agent_radius
-                        if i == 0
-                        else -self.x_semidim - self.agent_radius
+        # Render outcome path history
+        if self.show_outcome_path and len(self.outcome_history) > env_index:
+            history = self.outcome_history[env_index]
+            if len(history) > 1:
+                # Draw lines connecting consecutive outcome positions
+                for i in range(len(history) - 1):
+                    pos1 = history[i].numpy()
+                    pos2 = history[i + 1].numpy()
+                    path_line = rendering.Line(
+                        pos1,
+                        pos2,
+                        width=2,
                     )
-                ),
-                (
-                    0.0
-                    if not i % 2
-                    else (
-                        self.y_semidim + self.agent_radius
-                        if i == 1
-                        else -self.y_semidim - self.agent_radius
-                    )
-                ),
-            )
-            xform.set_rotation(torch.pi / 2 if not i % 2 else 0.0)
-            color = Color.BLACK.value
-            if isinstance(color, torch.Tensor) and len(color.shape) > 1:
-                color = color[env_index]
-            geom.set_color(*color)
-            geoms.append(geom)
+                    # Use a semi-transparent color for the path (e.g., gray with alpha)
+                    path_line.set_color(0.5, 0.5, 0.5)  # Gray color
+                    geoms.append(path_line)
+
+        # Render current outcome point
+        if self.show_outcome_point:
+            # Compute current outcome position from agent positions
+            # Only use voting agents (first n_agents), not viewport anchor agents
+            agent_positions = torch.stack([self.world.agents[i].state.pos for i in range(self.n_agents)], dim=0)
+            current_outcome_pos = self._compute_outcome_pos(agent_positions)  # Shape: (batch_dim, 2)
+            outcome_pos_env = current_outcome_pos[env_index]  # Shape: (2,)
+            
+            # Create a filled square for the outcome point
+            outcome_size = 0.03  # Size of the square (half-width from center)
+            x_center = outcome_pos_env[0].item()
+            y_center = outcome_pos_env[1].item()
+            
+            # Create square vertices (centered at outcome position)
+            square_vertices = [
+                (x_center - outcome_size, y_center - outcome_size),  # Bottom-left
+                (x_center + outcome_size, y_center - outcome_size),  # Bottom-right
+                (x_center + outcome_size, y_center + outcome_size),  # Top-right
+                (x_center - outcome_size, y_center + outcome_size),   # Top-left
+            ]
+            
+            try:
+                from vmas.simulator.rendering import FilledPolygon
+                outcome_square = FilledPolygon(square_vertices)
+                outcome_square.set_color(0.0, 0.0, 0.0)  # Black color for visibility
+                geoms.append(outcome_square)
+            except (ImportError, AttributeError):
+                # Fallback: use a simple filled polygon if FilledPolygon is not available
+                try:
+                    from vmas.simulator.rendering import make_polygon
+                    outcome_square = make_polygon(square_vertices)
+                    outcome_square.set_color(0.0, 0.0, 0.0)
+                    geoms.append(outcome_square)
+                except (ImportError, AttributeError):
+                    # Last resort: skip if rendering primitives are not available
+                    pass
+
+        # Render ideal outcome point as a star
+        if self.show_ideal_outcome:
+            ideal_outcome_pos_env = self.ideal_outcome_pos[env_index]  # Shape: (2,)
+            x_center = ideal_outcome_pos_env[0].item()
+            y_center = ideal_outcome_pos_env[1].item()
+            
+            # Create a 5-pointed star
+            import math
+            star_outer_radius = 0.04  # Outer radius of the star
+            star_inner_radius = 0.02  # Inner radius of the star
+            n_points = 5
+            
+            star_vertices = []
+            for i in range(n_points * 2):
+                angle = (i * math.pi) / n_points - math.pi / 2  # Start from top
+                if i % 2 == 0:
+                    # Outer point
+                    radius = star_outer_radius
+                else:
+                    # Inner point
+                    radius = star_inner_radius
+                x = x_center + radius * math.cos(angle)
+                y = y_center + radius * math.sin(angle)
+                star_vertices.append((x, y))
+            
+            try:
+                from vmas.simulator.rendering import FilledPolygon
+                ideal_star = FilledPolygon(star_vertices)
+                ideal_star.set_color(1.0, 0.84, 0.0)  # Gold/yellow color for high contrast with black square
+                geoms.append(ideal_star)
+            except (ImportError, AttributeError):
+                # Fallback: use a simple filled polygon if FilledPolygon is not available
+                try:
+                    from vmas.simulator.rendering import make_polygon
+                    ideal_star = make_polygon(star_vertices)
+                    ideal_star.set_color(1.0, 0.84, 0.0)  # Gold/yellow color
+                    geoms.append(ideal_star)
+                except (ImportError, AttributeError):
+                    # Last resort: skip if rendering primitives are not available
+                    pass
 
         return geoms
 
@@ -737,6 +1961,15 @@ if __name__ == "__main__":
         topology_view="overlay",
         topology_agent_index=0,
         aggregation_method="mean",
+        show_side_plots=True,
+        side_plot_size=0.25,  # Reduced size to make more room
+        side_plot_spacing=0.4,
+        side_plot_padding=2.0,  # Increase if plots are still cropped (try 2.5 or 3.0)
+        border_width=0.2,  # Spacing/gap between main plot and side plots (creates blank space)
+        # Convergence detection parameters
+        convergence_threshold=0.01,
+        convergence_window=10,
+        equilibrium_check_interval=5,
         # aggregation_weights=None,
         # alpha_plot=0.5,
     )
@@ -748,8 +1981,33 @@ if __name__ == "__main__":
             torch.randn((1, 2), device=env.device) * 0.1
             for _ in range(env.n_agents)
         ]
-        env.step(actions)
+        obs, rews, dones, infos = env.step(actions)
+        
+        # Check for convergence
+        if hasattr(env.scenario, 'converged') and env.scenario.converged[0]:
+            if env.scenario.convergence_step[0] == env.scenario.step_count:
+                print(f"\n✓ Nash equilibrium reached at step {env.scenario.step_count}!")
+                print(f"  Convergence threshold: {env.scenario.convergence_threshold}")
+                print(f"  All agents are at best-response positions.")
+        
+        # Display convergence info periodically
+        if i % 50 == 0 and i > 0:
+            if hasattr(env.scenario, 'converged'):
+                converged = env.scenario.converged[0].item()
+                step = env.scenario.step_count
+                if converged:
+                    conv_step = env.scenario.convergence_step[0].item()
+                    print(f"Step {step}: Converged at step {conv_step}")
+                else:
+                    print(f"Step {step}: Not yet converged")
+        
         env.render(
             mode="human",
             env_index=0,
         )
+        
+        # Early termination if converged
+        if hasattr(env.scenario, 'converged') and env.scenario.converged[0]:
+            if env.scenario.convergence_step[0] == env.scenario.step_count:
+                print(f"\nTerminating early due to Nash equilibrium convergence.")
+                break
