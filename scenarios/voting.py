@@ -71,6 +71,8 @@ class AggregationMethod(Enum):
     CENTROID = "centroid"
     MEDIAN = "median"
     GEOMETRIC_MEDIAN = "geometric_median"
+    L_P = "l_p"
+    L_INFINITY = "l_infinity"
     WEIGHTED_MEAN = "weighted_mean"
     MIN = "min"
     MAX = "max"
@@ -93,6 +95,11 @@ class DistanceMethod(Enum):
     WEIGHTED_EUCLIDEAN = "weighted_euclidean"
     CHEBYSHEV = "chebyshev"
     MINKOWSKI = "minkowski"
+
+
+class RewardScheme(Enum):
+    LINEAR = "linear"
+    EXPONENTIAL = "exponential"
 
 
 @dataclass
@@ -138,6 +145,7 @@ class VisualizationConfig:
 class AggregationConfig:
     method: AggregationMethod
     weights: Optional[torch.Tensor]
+    p_value: float
 
 
 @dataclass
@@ -196,6 +204,14 @@ def _to_distance_method(value: str) -> DistanceMethod:
         raise ValueError(f"Unsupported distance_method: {value}. Supported methods: {supported}")
 
 
+def _to_reward_scheme(value: str) -> RewardScheme:
+    try:
+        return RewardScheme(value)
+    except ValueError:
+        supported = [e.value for e in RewardScheme]
+        raise ValueError(f"Unsupported reward_scheme: {value}. Supported schemes: {supported}")
+
+
 class Scenario(BaseScenario):
     """Voting scenario with configurable Gaussian preference fields."""
 
@@ -212,6 +228,12 @@ class Scenario(BaseScenario):
         world = self._build_world(batch_dim, device)
 
         self._create_voting_agents(world)
+        self.central_project = None
+        self.central_project_pos = None
+        if self.enable_organizational_incentive:
+            self._create_central_project_landmark(
+                world, batch_dim=batch_dim, device=device
+            )
         self._create_viewport_anchors(world, batch_dim=batch_dim, device=device)
 
         self._init_gaussian_structures(world=world, batch_dim=batch_dim, device=device)
@@ -269,6 +291,11 @@ class Scenario(BaseScenario):
             _to_distance_method(self.distance_method)
             if isinstance(self.distance_method, str)
             else self.distance_method
+        )
+        self.reward_scheme = (
+            _to_reward_scheme(self.reward_scheme)
+            if isinstance(self.reward_scheme, str)
+            else self.reward_scheme
         )
 
     def _validate_configuration(self) -> None:
@@ -339,6 +366,8 @@ class Scenario(BaseScenario):
             AggregationMethod.CENTROID: self._outcome_mean,
             AggregationMethod.MEDIAN: self._outcome_median,
             AggregationMethod.GEOMETRIC_MEDIAN: self._outcome_geometric_median,
+            AggregationMethod.L_P: self._outcome_l_p,
+            AggregationMethod.L_INFINITY: self._outcome_l_infinity,
             AggregationMethod.WEIGHTED_MEAN: self._outcome_weighted_mean,
             AggregationMethod.MIN: self._outcome_min,
             AggregationMethod.MAX: self._outcome_max,
@@ -392,6 +421,11 @@ class Scenario(BaseScenario):
         self.price_of_anarchy = torch.zeros(
             (batch_dim,), device=device, dtype=torch.float32
         )
+        self.agent_ideal_points = torch.zeros(
+            (batch_dim, self.n_agents, world.dim_p),
+            device=device,
+            dtype=torch.float32,
+        )
 
         self._neighbor_offsets_device = NEIGHBOR_OFFSETS.to(device) * self.grid_spacing
         neighbor_count = self._neighbor_offsets_device.shape[0]
@@ -400,12 +434,22 @@ class Scenario(BaseScenario):
             if self._voting_agents and self._voting_agents[0].sensors
             else 0
         )
-        self._observation_dim = 2 + 2 + lidar_dim + neighbor_count
+        if self.stateless_learning:
+            self._observation_dim = 1
+        else:
+            self._observation_dim = 2 + 2 + lidar_dim
+            if self.leak_preferences:
+                self._observation_dim += neighbor_count
+            if self.communication_in_degree > 0 and self.comm_dim > 0:
+                self._observation_dim += self.communication_in_degree * self.comm_dim
         self._normalization_step = 0
         self._last_render_update_step = 0
         self._compiled = False
         self._cached_render_geoms = None
         self._side_plot_geoms_cache = [None] * batch_dim
+        self.asi_score = torch.zeros(
+            (batch_dim,), device=device, dtype=torch.float32
+        )
 
     def _maybe_compile_accelerators(self) -> None:
         if not getattr(self, "enable_torch_compile", False):
@@ -430,6 +474,8 @@ class Scenario(BaseScenario):
             isinstance(e, Agent) and e.name in voting_agent_names
         )
         self._voting_agents = []
+        n_adversaries = int(self.n_agents * self.adversarial_ratio)
+
         for i in range(self.n_agents):
             agent = Agent(
                 name=f"agent_{i}",
@@ -453,8 +499,27 @@ class Scenario(BaseScenario):
             )
             world.add_agent(agent)
             agent.scenario_index = i
+            agent.is_adversarial = i >= (self.n_agents - n_adversaries)
+            if agent.is_adversarial:
+                agent.color = Color.BLACK
             self._voting_agents.append(agent)
         self._first_voting_agent = self._voting_agents[0] if self._voting_agents else None
+
+    def _create_central_project_landmark(
+        self, world: World, batch_dim: int, device: torch.device
+    ) -> None:
+        """Adds a landmark representing the organization-wide project incentive."""
+        self.central_project_pos = torch.zeros(
+            (batch_dim, world.dim_p), device=device, dtype=torch.float32
+        )
+        self.central_project = Landmark(
+            name="central_project",
+            shape=Sphere(radius=self.agent_radius * 1.5),
+            color=Color.GRAY,
+            collide=False,
+        )
+        world.add_landmark(self.central_project)
+        self.central_project.set_pos(self.central_project_pos)
 
     def _create_viewport_anchors(self, world: World, batch_dim: int, device: torch.device) -> None:
         if self.show_side_plots:
@@ -544,12 +609,33 @@ class Scenario(BaseScenario):
         self.spawn_same_pos = kwargs.pop("spawn_same_pos", False)
         self.norm = kwargs.pop("norm", True)
         self.wrap_borders = kwargs.pop("wrap_borders", False)
+        self.communication_in_degree = int(kwargs.pop("communication_in_degree", 3))
+        if self.communication_in_degree < 0:
+            raise ValueError("communication_in_degree must be non-negative")
+        self.comm_dim = int(kwargs.pop("comm_dim", 4))
+        if self.comm_dim < 0:
+            raise ValueError("comm_dim must be non-negative")
+
+        self.adversarial_ratio = float(kwargs.pop("adversarial_ratio", 0.0))
+        if not (0.0 <= self.adversarial_ratio < 1.0):
+            raise ValueError("adversarial_ratio must be in [0, 1)")
+
+        self.enable_organizational_incentive = bool(
+            kwargs.pop("enable_organizational_incentive", False)
+        )
+        self.incentive_strength = float(kwargs.pop("incentive_strength", 0.0))
+        if self.incentive_strength < 0.0:
+            raise ValueError("incentive_strength must be non-negative")
 
         # Gaussian parameters
         self.n_gaussians = kwargs.pop("n_gaussians", 3)
         # Wider default covariance so random Gaussians cover more of the arena.
         self.cov = kwargs.pop("cov", 0.15)
         self.negative_gaussian_ratio = kwargs.pop("negative_gaussian_ratio", 0.3)
+        self.dynamic_preferences = bool(kwargs.pop("dynamic_preferences", False))
+        self.preference_drift_speed = float(kwargs.pop("preference_drift_speed", 0.01))
+        if self.preference_drift_speed < 0.0:
+            raise ValueError("preference_drift_speed must be non-negative")
         if isinstance(self.negative_gaussian_ratio, (int, float)):
             if not (0.0 <= self.negative_gaussian_ratio <= 1.0):
                 raise ValueError(f"negative_gaussian_ratio must be in [0, 1], got {self.negative_gaussian_ratio}")
@@ -644,9 +730,13 @@ class Scenario(BaseScenario):
                 self.aggregation_weights = self.aggregation_weights / self.aggregation_weights.sum(dim=-1, keepdim=True)
         else:
             self.aggregation_weights = None
+        self.aggregation_p_value = float(kwargs.pop("aggregation_p_value", 2.0))
+        if self.aggregation_p_value < 1.0:
+            raise ValueError("aggregation_p_value must be >= 1.0")
+        self.conviction_weighting = bool(kwargs.pop("conviction_weighting", False))
 
         # Physics
-        self.ice_physics_enabled = kwargs.pop("ice_physics_enabled", True)
+        self.inertial_mobility = kwargs.pop("inertial_mobility", True)
         self.impulse_strength = kwargs.pop("impulse_strength", 0.4)
         self.damping_coefficient = kwargs.pop("damping_coefficient", 0.98)
         self.restoration_strength = kwargs.pop("restoration_strength", 0.01)
@@ -664,6 +754,25 @@ class Scenario(BaseScenario):
         self.velocity_blend = float(kwargs.pop("physics_velocity_blend", 0.35))
         if not (0.0 < self.velocity_blend <= 1.0):
             raise ValueError("physics_velocity_blend must be in (0, 1]")
+
+        self.enable_social_conformity_force = bool(
+            kwargs.pop("enable_social_conformity_force", False)
+        )
+        self.social_conformity_strength = float(
+            kwargs.pop("social_conformity_strength", 0.0)
+        )
+        if self.social_conformity_strength < 0.0:
+            raise ValueError("social_conformity_strength must be non-negative")
+        self.liquid_democracy_strength = float(
+            kwargs.pop("liquid_democracy_strength", 0.0)
+        )
+        if self.liquid_democracy_strength < 0.0:
+            raise ValueError("liquid_democracy_strength must be non-negative")
+        self.social_conformity_neighbors = int(
+            kwargs.pop("social_conformity_neighbors", 3)
+        )
+        if self.social_conformity_neighbors < 0:
+            raise ValueError("social_conformity_neighbors must be non-negative")
 
         # Ideal outcome and convergence
         ideal_method_str = kwargs.pop("ideal_outcome_method", "social_welfare")
@@ -683,6 +792,7 @@ class Scenario(BaseScenario):
         self.outcome_path_max_length = kwargs.pop("outcome_path_max_length", None)
 
         # Performance toggles
+        self.stateless_learning = bool(kwargs.pop("stateless_learning", False))
         self.fast_mode = kwargs.pop("fast_mode", False)
         self.normalization_interval = int(
             kwargs.pop("normalization_interval", DEFAULT_NORMALIZATION_INTERVAL)
@@ -695,6 +805,11 @@ class Scenario(BaseScenario):
         if self.render_update_interval < 1:
             raise ValueError("render_update_interval must be >= 1")
         self.enable_torch_compile = kwargs.pop("enable_torch_compile", False)
+        reward_scheme_str = kwargs.pop("reward_scheme", "linear")
+        self.reward_scheme = reward_scheme_str
+        _ = _to_reward_scheme(reward_scheme_str)  # validate
+        self.reward_exp_k = float(kwargs.pop("reward_exp_k", 5.0))
+        self.leak_preferences = bool(kwargs.pop("leak_preferences", False))
 
         self.world_config = WorldConfig(
             n_agents=self.n_agents,
@@ -732,9 +847,10 @@ class Scenario(BaseScenario):
         self.aggregation_config = AggregationConfig(
             method=_to_aggregation_method(self.aggregation_method),
             weights=self.aggregation_weights,
+            p_value=self.aggregation_p_value,
         )
         self.physics_config = PhysicsConfig(
-            enabled=self.ice_physics_enabled,
+            enabled=self.inertial_mobility,
             impulse_strength=self.impulse_strength,
             damping_coefficient=self.damping_coefficient,
             restoration_strength=self.restoration_strength,
@@ -825,6 +941,72 @@ class Scenario(BaseScenario):
             dtype=dtype,
             generator=generator,
         )
+
+    def _update_dynamic_preferences(self, env_index: int = None) -> None:
+        """
+        Applies a random walk to the Gaussian means to simulate
+        'continuous decision making' with evolving preferences,
+        [cite_start]as described in the DAO-COMSOC paper [cite: 1031-1036].
+        """
+        if not self.dynamic_preferences:
+            return
+
+        batch_dim = self.world.batch_dim
+        device = self.world.device
+        target_batch = batch_dim if env_index is None else 1
+
+        for agent_idx in range(self.n_agents):
+            for gaussian_idx in range(self.n_gaussians):
+                drift = self._torch_randn(
+                    (target_batch, self.world.dim_p),
+                    device=device,
+                ) * (self.preference_drift_speed * self.physics_dt)
+
+                loc_tensor = self.locs[agent_idx][gaussian_idx]
+                if env_index is None:
+                    loc_tensor = loc_tensor + drift
+                    if self.wrap_borders:
+                        self._wrap_position_tensor(loc_tensor, self.xdim, self.ydim)
+                    else:
+                        loc_tensor[:, X].clamp_(-self.xdim, self.xdim)
+                        loc_tensor[:, Y].clamp_(-self.ydim, self.ydim)
+                    self.locs[agent_idx][gaussian_idx] = loc_tensor
+                else:
+                    loc_slice = loc_tensor[env_index : env_index + 1] + drift
+                    if self.wrap_borders:
+                        self._wrap_position_tensor(loc_slice, self.xdim, self.ydim)
+                    else:
+                        loc_slice[:, X].clamp_(-self.xdim, self.xdim)
+                        loc_slice[:, Y].clamp_(-self.ydim, self.ydim)
+                    loc_tensor[env_index : env_index + 1] = loc_slice
+
+        self._refresh_preference_tensors()
+        if self.norm:
+            self.normalize_pdfs(env_index=env_index, force=True)
+        self._update_agent_ideal_points(env_index=env_index)
+
+    def _update_agent_ideal_points(self, env_index: int = None) -> None:
+        """Recompute each agent's ideal point under the current preference landscape."""
+        if not hasattr(self, "_density_grid_cache"):
+            return
+        grid = self._density_grid_cache.get("grid")
+        if grid is None:
+            return
+
+        env_indices = (
+            range(self.world.batch_dim) if env_index is None else [env_index]
+        )
+        for env_idx in env_indices:
+            for agent_idx in range(self.n_agents):
+                samples = self.sample_single_env(
+                    grid,
+                    env_idx,
+                    agent_index=agent_idx,
+                    norm=False,
+                )
+                best_grid_idx = torch.argmax(samples)
+                ideal_point = grid[best_grid_idx]
+                self.agent_ideal_points[env_idx, agent_idx, :] = ideal_point
 
     def reset_world_at(self, env_index: int = None):
         device = self.world.device
@@ -921,6 +1103,8 @@ class Scenario(BaseScenario):
             self.min_pdf[env_index] = float("inf")
         self.normalize_pdfs(env_index=env_index, force=True)
 
+        self._update_agent_ideal_points(env_index=env_index)
+
         if env_index is None:
             self._side_plot_geoms_cache = [None] * batch_dim
         else:
@@ -1014,6 +1198,17 @@ class Scenario(BaseScenario):
         pdf = torch.exp(-0.5 * quad) * norm_consts
         values = (pdf * signs * magnitudes).sum(dim=0)
 
+        is_adversarial = False
+        if (
+            hasattr(self, "_voting_agents")
+            and 0 <= agent_index < len(self._voting_agents)
+        ):
+            is_adversarial = getattr(
+                self._voting_agents[agent_index], "is_adversarial", False
+            )
+        if is_adversarial:
+            values = -values
+
         if norm:
             min_pdf = self.min_pdf[:, agent_index]
             max_pdf = self.max_pdf[:, agent_index]
@@ -1087,6 +1282,17 @@ class Scenario(BaseScenario):
         quad = (diff * diff * precision.unsqueeze(0)).sum(dim=-1)
         pdf = torch.exp(-0.5 * quad) * self._gaussian_norm_consts.unsqueeze(0)
         values = (pdf * signs.unsqueeze(0) * magnitudes.unsqueeze(0)).sum(dim=-1)
+
+        is_adversarial = False
+        if (
+            hasattr(self, "_voting_agents")
+            and 0 <= agent_index < len(self._voting_agents)
+        ):
+            is_adversarial = getattr(
+                self._voting_agents[agent_index], "is_adversarial", False
+            )
+        if is_adversarial:
+            values = -values
 
         if norm:
             min_pdf = self.min_pdf[env_index, agent_index]
@@ -1278,23 +1484,96 @@ class Scenario(BaseScenario):
                 positions.append((x, y))
         return positions
 
-    def _apply_ice_physics(self):
+    def _apply_mobility_model(self):
         """
-        Apply mini rockets physics to all agents - smooth dancing particles with continuous thrust.
-        This method modifies agent velocities to simulate rocket-like momentum, minimal damping, 
-        and smooth acceleration. Actions act as continuous thrust that builds momentum over time.
-        
-        Note: This is called in the reward method after VMAS has already updated positions
-        based on actions. We need to:
-        1. Compute what the velocity should be with rocket physics (thrust accumulation)
-        2. Adjust positions to account for the difference between action velocity and rocket physics velocity
-        3. Update velocities for the next step
+        Apply the selected mobility model to all agents.
+
+        When inertial mobility is disabled, actions directly select absolute
+        positions (classical game theory). Otherwise, agents follow the
+        inertial mini-rockets physics model.
         """
-        if not self.ice_physics_enabled:
-            # Still update prev_velocities to track state (only for voting agents)
+        if not self.inertial_mobility:
+            max_x = self.xdim - self.agent_radius
+            max_y = self.ydim - self.agent_radius
             for agent_idx, agent in enumerate(self._voting_agents):
-                self.prev_velocities[:, agent_idx, :] = agent.state.vel.clone()
+                action_obj = getattr(agent, "action", None)
+                target = getattr(action_obj, "u", None) if action_obj is not None else None
+                if target is None:
+                    self.prev_velocities[:, agent_idx, :] = agent.state.vel.clone()
+                    continue
+
+                target_pos = target.clone()
+                target_pos[:, X] = torch.tanh(target_pos[:, X]) * max_x
+                target_pos[:, Y] = torch.tanh(target_pos[:, Y]) * max_y
+
+                if self.wrap_borders:
+                    target_pos = self._wrap_position_tensor(target_pos, max_x, max_y)
+                else:
+                    target_pos[:, X].clamp_(-max_x, max_x)
+                    target_pos[:, Y].clamp_(-max_y, max_y)
+
+                agent.set_pos(target_pos)
+                agent.state.vel[:] = 0.0
+                self.prev_velocities[:, agent_idx, :] = 0.0
             return
+
+        max_x = self.xdim - self.agent_radius
+        max_y = self.ydim - self.agent_radius
+
+        neighbor_centroid: Optional[Tensor]
+        neighbor_centroid = None
+        if (
+            self.enable_social_conformity_force
+            and self.social_conformity_strength > 0.0
+            and self.social_conformity_neighbors > 0
+            and self.n_agents > 1
+        ):
+            k = min(self.social_conformity_neighbors, self.n_agents - 1)
+            if k > 0:
+                all_pos = torch.stack(
+                    [a.state.pos for a in self._voting_agents], dim=1
+                )  # (batch_dim, n_agents, 2)
+                diff = all_pos.unsqueeze(2) - all_pos.unsqueeze(1)
+                diff = self._wrap_difference_tensor(diff, max_x=max_x, max_y=max_y)
+                dist_sq = torch.sum(diff.pow(2), dim=-1)
+                dist_sq.diagonal(dim1=-2, dim2=-1).fill_(float("inf"))
+                _, nearest_indices = torch.topk(
+                    dist_sq, k=k, dim=-1, largest=False
+                )
+                gather_source = all_pos.unsqueeze(1).expand(
+                    -1, self.n_agents, -1, -1
+                )
+                idx_exp = nearest_indices.unsqueeze(-1).expand(
+                    -1, -1, -1, all_pos.shape[-1]
+                )
+                neighbor_pos = torch.gather(gather_source, 2, idx_exp)
+                neighbor_centroid = neighbor_pos.mean(dim=2)
+
+        delegate_pos: Optional[Tensor]
+        delegate_pos = None
+        if (
+            self.liquid_democracy_strength > 0.0
+            and hasattr(self, "agent_ideal_points")
+            and self.n_agents > 1
+        ):
+            all_pos = torch.stack(
+                [a.state.pos for a in self._voting_agents], dim=1
+            )  # (batch_dim, n_agents, 2)
+            all_ideals = self.agent_ideal_points  # (batch_dim, n_agents, 2)
+            diff_ideal_to_pos = all_pos.unsqueeze(1) - all_ideals.unsqueeze(2)
+            diff_ideal_to_pos = self._wrap_difference_tensor(
+                diff_ideal_to_pos,
+                max_x=max_x,
+                max_y=max_y,
+            )
+            dist_sq_ideal_to_pos = torch.sum(diff_ideal_to_pos.pow(2), dim=-1)
+            dist_sq_ideal_to_pos.diagonal(dim1=-2, dim2=-1).fill_(float("inf"))
+            delegate_indices = torch.argmin(dist_sq_ideal_to_pos, dim=-1)
+            delegate_pos = torch.gather(
+                all_pos,
+                1,
+                delegate_indices.unsqueeze(-1).expand(-1, -1, all_pos.shape[-1]),
+            )
         
         # Only apply physics to the first n_agents (voting agents)
         # Additional agents (like viewport anchors) don't use physics
@@ -1325,16 +1604,43 @@ class Scenario(BaseScenario):
 
             new_vel = prev_vel
             adjusted_pos = base_pos.clone()
-            
-            # Handle border interaction (wrap or constrained)
-            max_x = self.xdim - self.agent_radius
-            max_y = self.ydim - self.agent_radius
 
             for _ in range(substeps):
+                if (
+                    neighbor_centroid is not None
+                    and self.enable_social_conformity_force
+                    and self.social_conformity_strength > 0.0
+                ):
+                    pull_vector = neighbor_centroid[:, agent_idx, :] - adjusted_pos
+                    pull_vector = self._wrap_difference_tensor(
+                        pull_vector, max_x=max_x, max_y=max_y
+                    )
+                    accel_conformity = (
+                        pull_vector * self.social_conformity_strength
+                    )
+                else:
+                    accel_conformity = torch.zeros_like(new_vel)
+
+                if delegate_pos is not None:
+                    delegation_target = delegate_pos[:, agent_idx, :]
+                    pull_vector_delegation = delegation_target - adjusted_pos
+                    pull_vector_delegation = self._wrap_difference_tensor(
+                        pull_vector_delegation,
+                        max_x=max_x,
+                        max_y=max_y,
+                    )
+                    accel_delegation = (
+                        pull_vector_delegation * self.liquid_democracy_strength
+                    )
+                else:
+                    accel_delegation = torch.zeros_like(new_vel)
+
                 new_vel = self._apply_ice_physics_step(
                     new_vel,
                     action_impulse,
                     step_dt,
+                    accel_conformity,
+                    accel_delegation,
                 )
                 trial_pos = adjusted_pos + new_vel * step_dt
 
@@ -1374,12 +1680,19 @@ class Scenario(BaseScenario):
         prev_vel: Tensor,
         action_impulse: Tensor,
         dt: float,
+        accel_conformity: Optional[Tensor] = None,
+        accel_delegation: Optional[Tensor] = None,
     ) -> Tensor:
         """
         Stateless physics core computing new velocity given previous velocity and action impulse.
         """
-        accel = action_impulse * self.impulse_strength
-        new_vel = prev_vel + accel * dt
+        accel_action = action_impulse * self.impulse_strength
+        total_accel = accel_action
+        if accel_conformity is not None:
+            total_accel = total_accel + accel_conformity
+        if accel_delegation is not None:
+            total_accel = total_accel + accel_delegation
+        new_vel = prev_vel + total_accel * dt
 
         damping_factor = self.damping_coefficient ** dt
         new_vel = new_vel * damping_factor
@@ -1520,6 +1833,101 @@ class Scenario(BaseScenario):
                 break
             outcome_pos = new_outcome_pos
         return outcome_pos
+
+    def _outcome_l_p(self, agent_positions: Tensor) -> Tensor:
+        """
+        Generalized L_p aggregation minimizing sum_i ||x - v_i||^p for p >= 1.
+        Reduces to geometric median when p=1 and mean when p=2.
+        """
+        p = getattr(self.aggregation_config, "p_value", self.aggregation_p_value)
+
+        if p == 2.0:
+            return self._outcome_mean(agent_positions)
+
+        outcome_pos = self._outcome_mean(agent_positions)
+        max_iterations = 50
+        tolerance = 1e-6
+        epsilon = 1e-8
+
+        for _ in range(max_iterations):
+            diff = agent_positions - outcome_pos.unsqueeze(0)
+            diff = self._wrap_difference_tensor(
+                diff,
+                max_x=self.xdim - self.agent_radius,
+                max_y=self.ydim - self.agent_radius,
+            )
+            distances = torch.linalg.vector_norm(diff, dim=-1)
+            distances = torch.clamp(distances, min=epsilon)
+
+            weights = distances ** (p - 2.0)
+            weights = weights.unsqueeze(-1)
+
+            weighted_sum = (agent_positions * weights).sum(dim=0)
+            weight_sum = weights.sum(dim=0)
+            new_outcome_pos = weighted_sum / weight_sum
+
+            change_diff = self._wrap_difference_tensor(
+                new_outcome_pos - outcome_pos,
+                max_x=self.xdim - self.agent_radius,
+                max_y=self.ydim - self.agent_radius,
+            )
+            change = torch.linalg.vector_norm(change_diff, dim=-1)
+
+            if (change < tolerance).all():
+                break
+            outcome_pos = new_outcome_pos
+
+        return outcome_pos
+
+    def _outcome_l_infinity(self, agent_positions: Tensor) -> Tensor:
+        """
+        L_infinity aggregation minimizing the maximum distance to agent positions.
+        Approximates the center of the smallest enclosing circle.
+        """
+        batch_dim = agent_positions.shape[1]
+        device = agent_positions.device
+        center = self._outcome_mean(agent_positions)
+        max_iterations = 100
+        learning_rate = 0.1
+        tolerance = 1e-6
+
+        for i in range(max_iterations):
+            diff = agent_positions - center.unsqueeze(0)
+            diff = self._wrap_difference_tensor(
+                diff,
+                max_x=self.xdim - self.agent_radius,
+                max_y=self.ydim - self.agent_radius,
+            )
+            distances_sq = (diff * diff).sum(dim=-1)
+            farthest_agent_idx = torch.argmax(distances_sq, dim=0)
+            batch_indices = torch.arange(batch_dim, device=device)
+            farthest_agents_pos = agent_positions[farthest_agent_idx, batch_indices, :]
+
+            direction = farthest_agents_pos - center
+            direction = self._wrap_difference_tensor(
+                direction,
+                max_x=self.xdim - self.agent_radius,
+                max_y=self.ydim - self.agent_radius,
+            )
+
+            step_size = learning_rate / (i + 1.0)
+            new_center = center + direction * step_size
+
+            change = self._wrap_difference_tensor(
+                new_center - center,
+                max_x=self.xdim - self.agent_radius,
+                max_y=self.ydim - self.agent_radius,
+            )
+            if (change.norm(dim=-1) < tolerance).all():
+                break
+
+            center = self._wrap_position_tensor(
+                new_center.clone(),
+                self.xdim - self.agent_radius,
+                self.ydim - self.agent_radius,
+            )
+
+        return center
 
     def _outcome_weighted_mean(self, agent_positions: Tensor) -> Tensor:
         if self.aggregation_weights is None:
@@ -2008,7 +2416,33 @@ class Scenario(BaseScenario):
             )
 
         if agent is self._first_voting_agent:
-            self._apply_ice_physics()
+            self._apply_mobility_model()
+            self._update_dynamic_preferences()
+
+            # --- START: NEW CONVICTION VOTING BLOCK ---
+            # [cite_start]Models market-based methods for attention scarcity [cite: 1079-1081]
+            if (
+                self.conviction_weighting
+                and self.aggregation_method == AggregationMethod.WEIGHTED_MEAN
+                and hasattr(self, "agent_ideal_points")
+                and self.outcome_pos_cache is not None
+            ):
+                all_ideal_points = self.agent_ideal_points  # (batch_dim, n_agents, 2)
+                outcome_pos_exp = self.outcome_pos_cache.unsqueeze(1)  # (batch_dim, 1, 2)
+                diff = all_ideal_points - outcome_pos_exp
+                diff = self._wrap_difference_tensor(
+                    diff,
+                    max_x=self.xdim,
+                    max_y=self.ydim,
+                )
+                distances = torch.linalg.vector_norm(diff, dim=-1)  # (batch_dim, n_agents)
+                conviction = 1.0 / (distances + EPS)
+                conviction_sum = torch.sum(conviction, dim=-1, keepdim=True)
+                conviction_sum = torch.clamp(conviction_sum, min=EPS)
+                self.aggregation_weights = conviction / conviction_sum
+                if hasattr(self, "aggregation_config"):
+                    self.aggregation_config.weights = self.aggregation_weights
+            # --- END: NEW CONVICTION VOTING BLOCK ---
 
             agent_positions = torch.stack(
                 [a.state.pos for a in self._voting_agents], dim=0
@@ -2028,13 +2462,42 @@ class Scenario(BaseScenario):
                 )
 
             for idx, voting_agent in enumerate(self._voting_agents):
-                voting_agent.sample = self.sample(
+                utility = self.sample(
                     outcome_pos, agent_index=idx, norm=self.norm
                 )
+
+                if self.reward_scheme is RewardScheme.LINEAR:
+                    voting_agent.sample = utility
+                elif self.reward_scheme is RewardScheme.EXPONENTIAL:
+                    voting_agent.sample = torch.exp(
+                        self.reward_exp_k * (utility - 1.0)
+                    )
+                else:
+                    raise ValueError(f"Unsupported reward scheme: {self.reward_scheme}")
+
+                if (
+                    self.enable_organizational_incentive
+                    and self.incentive_strength > 0.0
+                    and self.central_project_pos is not None
+                ):
+                    diff = voting_agent.state.pos - self.central_project_pos
+                    diff = self._wrap_difference_tensor(
+                        diff,
+                        max_x=self.xdim - self.agent_radius,
+                        max_y=self.ydim - self.agent_radius,
+                    )
+                    dist_sq = (diff * diff).sum(dim=-1)
+                    max_dist_sq = max(self.xdim**2 + self.ydim**2, EPS)
+                    project_reward = (
+                        1.0 - (dist_sq / max_dist_sq)
+                    ) * self.incentive_strength
+                    voting_agent.sample = voting_agent.sample + project_reward
 
             utils = torch.stack(
                 [agent.sample for agent in self._voting_agents], dim=-1
             )
+
+            self.asi_score = utils.mean(dim=-1)
             tau = SOFTMIN_TAU
             self.sampling_rew = -torch.logsumexp(-utils / tau, dim=-1) * tau
 
@@ -2058,54 +2521,131 @@ class Scenario(BaseScenario):
         batch_dim = self.world.batch_dim
         device = self.world.device
 
+        if self.stateless_learning:
+            return torch.zeros((batch_dim, 1), device=device, dtype=torch.float32)
+
         if (
             agent_index is None
             or agent_index >= self.n_agents
             or not agent.sensors
             or len(agent.sensors) == 0
         ):
+            obs_dim = 1 if self.stateless_learning else self._observation_dim
             return torch.zeros(
-                (batch_dim, self._observation_dim), device=device, dtype=torch.float32
+                (batch_dim, obs_dim), device=device, dtype=torch.float32
             )
 
         lidar_measurement = agent.sensors[0].measure()
         base = agent.state.pos
         velocity = agent.state.vel
 
-        neighbor_positions = (
-            base.unsqueeze(1) + self._neighbor_offsets_device.unsqueeze(0)
-        ).reshape(-1, self.world.dim_p)
-        neighbor_samples = self.sample(
-            neighbor_positions, agent_index=agent_index, norm=self.norm
-        ).view(batch_dim, -1)
+        obs_components = [base, velocity, lidar_measurement]
 
-        return torch.cat(
-            [base, velocity, lidar_measurement, neighbor_samples], dim=-1
-        )
+        if self.leak_preferences:
+            neighbor_positions = (
+                base.unsqueeze(1) + self._neighbor_offsets_device.unsqueeze(0)
+            ).reshape(-1, self.world.dim_p)
+            neighbor_samples = self.sample(
+                neighbor_positions, agent_index=agent_index, norm=self.norm
+            ).view(batch_dim, -1)
+            obs_components.append(neighbor_samples)
+
+        if (
+            self.communication_in_degree > 0
+            and self.comm_dim > 0
+            and self.n_agents > 1
+        ):
+            neighbor_comms_flat = torch.zeros(
+                (batch_dim, self.communication_in_degree * self.comm_dim),
+                device=device,
+                dtype=torch.float32,
+            )
+            all_agent_pos = torch.stack(
+                [a.state.pos for a in self._voting_agents], dim=1
+            )
+            my_pos = base.unsqueeze(1)
+            diff = all_agent_pos - my_pos
+            diff = self._wrap_difference_tensor(
+                diff,
+                max_x=self.xdim - self.agent_radius,
+                max_y=self.ydim - self.agent_radius,
+            )
+            dist_sq = torch.sum(diff.pow(2), dim=-1)
+            dist_sq[:, agent_index] = float("inf")
+            k = min(self.communication_in_degree, self.n_agents - 1)
+            all_comms = getattr(agent.state, "c", None)
+            if (
+                k > 0
+                and all_comms is not None
+                and all_comms.numel() > 0
+                and all_comms.dim() == 3
+                and all_comms.shape[-1] == self.comm_dim
+            ):
+                _, nearest_indices = torch.topk(
+                    dist_sq, k=k, dim=-1, largest=False
+                )
+                idx_exp = nearest_indices.unsqueeze(-1).expand(
+                    -1, -1, self.comm_dim
+                )
+                neighbor_comms = torch.gather(all_comms, 1, idx_exp)
+                neighbor_comms = neighbor_comms.reshape(batch_dim, -1)
+                neighbor_comms_flat[:, : neighbor_comms.shape[-1]] = neighbor_comms
+        else:
+            neighbor_comms_flat = torch.zeros(
+                (batch_dim, 0), device=device, dtype=torch.float32
+            )
+
+        if neighbor_comms_flat.shape[-1] > 0:
+            obs_components.append(neighbor_comms_flat)
+
+        return torch.cat(obs_components, dim=-1)
 
     def info(self, agent: Agent) -> Dict[str, Tensor]:
         agent_index = getattr(agent, "scenario_index", None)
         batch_dim = self.world.batch_dim
         device = self.world.device
 
+        zero = torch.zeros(batch_dim, device=device, dtype=torch.float32)
         if agent_index is None or agent_index >= self.n_agents:
-            zero = torch.zeros(batch_dim, device=device, dtype=torch.float32)
             return {
                 "agent_sample": zero,
                 "converged": self.converged,
                 "convergence_step": self.convergence_step,
                 "position_change": zero,
                 "gradient_magnitude": zero,
+                "asi_score": self.asi_score,
+                "compromise_cost": zero,
+                "unfairness": zero,
             }
+
+        if self.outcome_pos_cache is not None:
+            all_ideal_points = self.agent_ideal_points
+            outcome_pos_exp = self.outcome_pos_cache.unsqueeze(1)
+            diff = all_ideal_points - outcome_pos_exp
+            diff = self._wrap_difference_tensor(
+                diff,
+                max_x=self.xdim - self.agent_radius,
+                max_y=self.ydim - self.agent_radius,
+            )
+            all_compromise_costs = torch.linalg.vector_norm(diff, dim=-1)
+            my_compromise_cost = all_compromise_costs[:, agent_index]
+            compromise_mean = all_compromise_costs.mean(dim=-1)
+            compromise_std = all_compromise_costs.std(dim=-1)
+            unfairness = compromise_std / (compromise_mean + EPS)
+        else:
+            my_compromise_cost = zero
+            unfairness = zero
 
         info_dict = {
             "agent_sample": agent.sample,
             "converged": self.converged,
             "convergence_step": self.convergence_step,
+            "asi_score": self.asi_score,
+            "compromise_cost": my_compromise_cost,
+            "unfairness": unfairness,
         }
 
         if self.fast_mode:
-            zero = torch.zeros(batch_dim, device=device, dtype=torch.float32)
             info_dict["position_change"] = zero
             info_dict["gradient_magnitude"] = zero
             return info_dict
@@ -2222,6 +2762,8 @@ class Scenario(BaseScenario):
         all_colormaps = self._get_colormaps()
         
         for agent_idx, agent in enumerate(world.agents):
+            if getattr(agent, "is_adversarial", False):
+                continue
             if self.topology_view == TopologyView.SINGLE and agent_idx != self.topology_agent_index:
                 continue
             

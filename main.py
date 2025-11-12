@@ -1,5 +1,8 @@
+from learning import train
+
+
 def main():
-    print("Hello from vmas-voting!")
+    train()
 
 
 if __name__ == "__main__":
