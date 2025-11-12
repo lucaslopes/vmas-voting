@@ -770,7 +770,9 @@ class Scenario(BaseScenario):
             if env_index is not None:
                 ygrid, xgrid = torch.meshgrid(ypoints, xpoints, indexing="ij")
                 pos = torch.stack((xgrid, ygrid), dim=-1).reshape(-1, 2)
-                sample = self.sample_single_env(pos, env_index, agent_index=agent_idx, norm=False)
+                sample = self.sample_single_env(
+                    pos, env_index, agent_index=agent_idx, norm=False
+                )
                 self.max_pdf[env_index, agent_idx] = sample.max()
                 self.min_pdf[env_index, agent_idx] = sample.min()
             else:
@@ -780,8 +782,12 @@ class Scenario(BaseScenario):
                             [x, y], device=self.world.device, dtype=torch.float32
                         ).repeat(self.world.batch_dim, 1)
                         sample = self.sample(pos, agent_index=agent_idx, norm=False)
-                        self.max_pdf[:, agent_idx] = torch.maximum(self.max_pdf[:, agent_idx], sample)
-                        self.min_pdf[:, agent_idx] = torch.minimum(self.min_pdf[:, agent_idx], sample)
+                        self.max_pdf[:, agent_idx] = torch.maximum(
+                            self.max_pdf[:, agent_idx], sample
+                        )
+                        self.min_pdf[:, agent_idx] = torch.minimum(
+                            self.min_pdf[:, agent_idx], sample
+                        )
 
     # Backward-compat alias for original misspelling
     nomrlize_pdf = normalize_pdfs
@@ -1248,26 +1254,45 @@ class Scenario(BaseScenario):
             outcome_pos = new_outcome_pos
         return outcome_pos
 
+    def _grid_search(
+        self,
+        utility_func: Callable[[Tensor, int, int], Tensor],
+        grid_resolution: int,
+    ) -> Tensor:
+        xpoints = torch.linspace(
+            -self.xdim, self.xdim, grid_resolution, device=self.world.device
+        )
+        ypoints = torch.linspace(
+            -self.ydim, self.ydim, grid_resolution, device=self.world.device
+        )
+        y_grid, x_grid = torch.meshgrid(ypoints, xpoints, indexing="ij")
+        grid = torch.stack((x_grid, y_grid), dim=-1)
+        test_positions = grid.reshape(-1, 2)
+        grid_size = test_positions.shape[0]
+        batch_dim = self.world.batch_dim
+        expanded_pos = test_positions.unsqueeze(1).expand(grid_size, batch_dim, 2)
+        reshaped_pos = expanded_pos.reshape(grid_size * batch_dim, 2)
+        utilities = utility_func(reshaped_pos, grid_size, batch_dim)
+        reshaped_utilities = utilities.reshape(grid_size, batch_dim)
+        best_indices = torch.argmax(reshaped_utilities, dim=0)
+        best_pos = test_positions[best_indices]
+        return best_pos
+
     def _ideal_maximin(self, agent_positions: Tensor) -> Tensor:
         grid_resolution = 50
-        xpoints = torch.linspace(-self.xdim, self.xdim, grid_resolution, device=self.world.device)
-        ypoints = torch.linspace(-self.ydim, self.ydim, grid_resolution, device=self.world.device)
-        best_pos = agent_positions.mean(dim=0)
-        best_min_utility = torch.full((self.world.batch_dim,), float('-inf'), device=self.world.device)
-        for x in xpoints:
-            for y in ypoints:
-                test_pos = torch.stack([x, y], dim=-1).unsqueeze(0).expand(self.world.batch_dim, -1)
-                utilities = []
-                for agent_idx in range(self.n_agents):
-                    utility = self.sample(test_pos, agent_index=agent_idx, norm=self.norm)
-                    utilities.append(utility)
-                utilities = torch.stack(utilities, dim=0)
-                min_utility = utilities.min(dim=0)[0]
-                better_mask = min_utility > best_min_utility
-                if better_mask.any():
-                    best_pos[better_mask] = test_pos[better_mask]
-                    best_min_utility[better_mask] = min_utility[better_mask]
-        return best_pos
+
+        def utility_func(reshaped_pos, grid_size, batch_dim):
+            utilities = torch.stack(
+                [
+                    self.sample(reshaped_pos, agent_index=i, norm=self.norm)
+                    for i in range(self.n_agents)
+                ],
+                dim=0,
+            )
+            min_utility, _ = utilities.min(dim=0)
+            return min_utility
+
+        return self._grid_search(utility_func, grid_resolution)
 
     def _ideal_minimax_distance(self, agent_positions: Tensor, env_index: Optional[int] = None) -> Tensor:
         all_centers = []
@@ -1301,20 +1326,13 @@ class Scenario(BaseScenario):
 
     def _ideal_minimax_regret(self, agent_positions: Tensor) -> Tensor:
         grid_resolution = 30
-        xpoints = torch.linspace(-self.xdim, self.xdim, grid_resolution, device=self.world.device)
-        ypoints = torch.linspace(-self.ydim, self.ydim, grid_resolution, device=self.world.device)
         agent_ideals = []
         for agent_idx in range(self.n_agents):
-            best_pos = agent_positions[agent_idx]
-            best_utility = torch.full((self.world.batch_dim,), float('-inf'), device=self.world.device)
-            for x in xpoints:
-                for y in ypoints:
-                    test_pos = torch.stack([x, y], dim=-1).unsqueeze(0).expand(self.world.batch_dim, -1)
-                    utility = self.sample(test_pos, agent_index=agent_idx, norm=self.norm)
-                    better_mask = utility > best_utility
-                    if better_mask.any():
-                        best_pos[better_mask] = test_pos[better_mask]
-                        best_utility[better_mask] = utility[better_mask]
+
+            def utility_func(reshaped_pos, grid_size, batch_dim):
+                return self.sample(reshaped_pos, agent_index=agent_idx, norm=self.norm)
+
+            best_pos = self._grid_search(utility_func, grid_resolution)
             agent_ideals.append(best_pos)
         agent_ideals = torch.stack(agent_ideals, dim=0)
         ideal_pos = agent_ideals.mean(dim=0)
@@ -1337,45 +1355,35 @@ class Scenario(BaseScenario):
 
     def _ideal_social_welfare(self, agent_positions: Tensor) -> Tensor:
         grid_resolution = 50
-        xpoints = torch.linspace(-self.xdim, self.xdim, grid_resolution, device=self.world.device)
-        ypoints = torch.linspace(-self.ydim, self.ydim, grid_resolution, device=self.world.device)
-        best_pos = agent_positions.mean(dim=0)
-        best_total_utility = torch.full((self.world.batch_dim,), float('-inf'), device=self.world.device)
-        for x in xpoints:
-            for y in ypoints:
-                test_pos = torch.stack([x, y], dim=-1).unsqueeze(0).expand(self.world.batch_dim, -1)
-                utilities = []
-                for agent_idx in range(self.n_agents):
-                    utility = self.sample(test_pos, agent_index=agent_idx, norm=self.norm)
-                    utilities.append(utility)
-                utilities = torch.stack(utilities, dim=0)
-                total_utility = utilities.sum(dim=0)
-                better_mask = total_utility > best_total_utility
-                if better_mask.any():
-                    best_pos[better_mask] = test_pos[better_mask]
-                    best_total_utility[better_mask] = total_utility[better_mask]
-        return best_pos
+
+        def utility_func(reshaped_pos, grid_size, batch_dim):
+            utilities = torch.stack(
+                [
+                    self.sample(reshaped_pos, agent_index=i, norm=self.norm)
+                    for i in range(self.n_agents)
+                ],
+                dim=0,
+            )
+            total_utility = utilities.sum(dim=0)
+            return total_utility
+
+        return self._grid_search(utility_func, grid_resolution)
 
     def _ideal_nash(self, agent_positions: Tensor) -> Tensor:
         ideal_pos = agent_positions.mean(dim=0)
         max_iterations = 20
         tolerance = 1e-4
         grid_resolution = 30
-        xpoints = torch.linspace(-self.xdim, self.xdim, grid_resolution, device=self.world.device)
-        ypoints = torch.linspace(-self.ydim, self.ydim, grid_resolution, device=self.world.device)
         for _ in range(max_iterations):
             best_responses = []
             for agent_idx in range(self.n_agents):
-                best_response = ideal_pos.clone()
-                best_utility = torch.full((self.world.batch_dim,), float('-inf'), device=self.world.device)
-                for x in xpoints:
-                    for y in ypoints:
-                        test_pos = torch.stack([x, y], dim=-1).unsqueeze(0).expand(self.world.batch_dim, -1)
-                        utility = self.sample(test_pos, agent_index=agent_idx, norm=self.norm)
-                        better_mask = utility > best_utility
-                        if better_mask.any():
-                            best_response[better_mask] = test_pos[better_mask]
-                            best_utility[better_mask] = utility[better_mask]
+
+                def utility_func(reshaped_pos, grid_size, batch_dim):
+                    return self.sample(
+                        reshaped_pos, agent_index=agent_idx, norm=self.norm
+                    )
+
+                best_response = self._grid_search(utility_func, grid_resolution)
                 best_responses.append(best_response)
             best_responses = torch.stack(best_responses, dim=0)
             new_ideal_pos = best_responses.mean(dim=0)
