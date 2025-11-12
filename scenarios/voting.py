@@ -1,6 +1,6 @@
 """
 Multi-Agent Reinforcement Learning (MARL) scenario for collective decision-making through
-emergent convergence. Agents "dance" in a 2D preference space, each with a known Gaussian
+emergent convergence. Agents "dance" in a 2D preference space, each with a particular Gaussian
 mixture preference distribution. Through their movements and interactions, agents collectively
 determine an aggregate outcome position (via mean, median, or other aggregation methods).
 
@@ -12,6 +12,13 @@ hypothesis is that if this MARL approach successfully converges to ideal outcome
 simplified setting, it may also work in realistic conditions: N-dimensional preference spaces
 with private (unknown) preference distributions. The 2D case serves as a proof-of-concept that
 decentralized agents can discover optimal collective decisions through local interactions.
+
+By default each Gaussian preference lobe uses a covariance of 0.15 on both axes, yielding a
+broader spread so randomly sampled preferences cover more of the arena.
+
+Reproducibility note:
+    Pass `seed=<int>` when building the scenario to replay identical stochastic initializations
+    and physics draws across runs.
 """
 
 from __future__ import annotations
@@ -101,6 +108,7 @@ class WorldConfig:
     collisions: bool
     spawn_same_pos: bool
     norm: bool
+    wrap_borders: bool
 
 
 @dataclass
@@ -139,6 +147,10 @@ class PhysicsConfig:
     damping_coefficient: float
     restoration_strength: float
     max_velocity: Optional[float]
+    time_delta: float
+    substeps: int
+    max_impulse_magnitude: Optional[float]
+    velocity_blend: float
 
 
 @dataclass
@@ -222,6 +234,7 @@ class Scenario(BaseScenario):
         self.world_batch_dim = batch_dim
         self.world_device = device
         self._parse_kwargs_to_configs(batch_dim=batch_dim, device=device, kwargs=kwargs)
+        self._initialize_rngs(device=device)
 
         self.covs = (
             [self.cov] * self.n_gaussians if isinstance(self.cov, float) else self.cov
@@ -237,6 +250,11 @@ class Scenario(BaseScenario):
         self._gaussian_norm_consts = 1.0 / (2 * math.pi * cov_tensor)
 
         # Convert aggregation/distance configs to enums eagerly
+        self.topology_view = (
+            _to_topology_view(self.topology_view)
+            if isinstance(self.topology_view, str)
+            else self.topology_view
+        )
         self.aggregation_method = (
             _to_aggregation_method(self.aggregation_method)
             if isinstance(self.aggregation_method, str)
@@ -387,6 +405,7 @@ class Scenario(BaseScenario):
         self._last_render_update_step = 0
         self._compiled = False
         self._cached_render_geoms = None
+        self._side_plot_geoms_cache = [None] * batch_dim
 
     def _maybe_compile_accelerators(self) -> None:
         if not getattr(self, "enable_torch_compile", False):
@@ -483,7 +502,7 @@ class Scenario(BaseScenario):
             n_negative = int(round(ratio * self.n_gaussians))
             n_positive = self.n_gaussians - n_negative
             signs_list = [-1] * n_negative + [1] * n_positive
-            random.shuffle(signs_list)
+            self._python_rng.shuffle(signs_list)
             agent_signs = []
             agent_magnitudes = []
             for gaussian_idx in range(self.n_gaussians):
@@ -493,13 +512,26 @@ class Scenario(BaseScenario):
                 if self.gaussian_magnitudes_provided is not None:
                     magnitude = self.gaussian_magnitudes_provided[agent_idx, gaussian_idx, :]
                 else:
-                    magnitude = torch.zeros((batch_dim,), device=device, dtype=torch.float32).uniform_(0.5, 1.5)
+                    magnitude = self._torch_uniform(
+                        (batch_dim,),
+                        low=0.5,
+                        high=1.5,
+                        device=device,
+                        dtype=torch.float32,
+                    )
                 agent_magnitudes.append(magnitude)
             self.gaussian_signs.append(agent_signs)
             self.gaussian_magnitudes.append(agent_magnitudes)
 
     def _parse_kwargs_to_configs(self, batch_dim: int, device: torch.device, kwargs: Dict):
         # Core world parameters
+        self.seed = kwargs.pop("seed", None)
+        if self.seed is not None:
+            if not isinstance(self.seed, int):
+                raise ValueError(f"seed must be an integer, got {type(self.seed)}")
+            if self.seed < 0:
+                raise ValueError("seed must be non-negative")
+
         self.n_agents = kwargs.pop("n_agents", 3)
         self.shared_rew = kwargs.pop("shared_rew", False)
         self.comms_range = kwargs.pop("comms_range", 0.0)
@@ -511,10 +543,12 @@ class Scenario(BaseScenario):
         self.collisions = kwargs.pop("collisions", True)
         self.spawn_same_pos = kwargs.pop("spawn_same_pos", False)
         self.norm = kwargs.pop("norm", True)
+        self.wrap_borders = kwargs.pop("wrap_borders", False)
 
         # Gaussian parameters
         self.n_gaussians = kwargs.pop("n_gaussians", 3)
-        self.cov = kwargs.pop("cov", 0.05)
+        # Wider default covariance so random Gaussians cover more of the arena.
+        self.cov = kwargs.pop("cov", 0.15)
         self.negative_gaussian_ratio = kwargs.pop("negative_gaussian_ratio", 0.3)
         if isinstance(self.negative_gaussian_ratio, (int, float)):
             if not (0.0 <= self.negative_gaussian_ratio <= 1.0):
@@ -617,9 +651,22 @@ class Scenario(BaseScenario):
         self.damping_coefficient = kwargs.pop("damping_coefficient", 0.98)
         self.restoration_strength = kwargs.pop("restoration_strength", 0.01)
         self.max_velocity = kwargs.pop("max_velocity", None)
+        self.physics_dt = float(kwargs.pop("physics_dt", 1.0))
+        if self.physics_dt <= 0.0:
+            raise ValueError("physics_dt must be > 0")
+        self.physics_substeps = int(kwargs.pop("physics_substeps", 4))
+        if self.physics_substeps < 1:
+            raise ValueError("physics_substeps must be >= 1")
+        max_impulse_mag = kwargs.pop("max_impulse_magnitude", None)
+        self.max_impulse_magnitude = (
+            float(max_impulse_mag) if max_impulse_mag is not None else None
+        )
+        self.velocity_blend = float(kwargs.pop("physics_velocity_blend", 0.35))
+        if not (0.0 < self.velocity_blend <= 1.0):
+            raise ValueError("physics_velocity_blend must be in (0, 1]")
 
         # Ideal outcome and convergence
-        ideal_method_str = kwargs.pop("ideal_outcome_method", "maximin")
+        ideal_method_str = kwargs.pop("ideal_outcome_method", "social_welfare")
         _ = _to_ideal_outcome_method(ideal_method_str)  # validate
         self.ideal_outcome_method = ideal_method_str
         self.distance_method = kwargs.pop("distance_method", "euclidean")
@@ -661,6 +708,7 @@ class Scenario(BaseScenario):
             collisions=self.collisions,
             spawn_same_pos=self.spawn_same_pos,
             norm=self.norm,
+            wrap_borders=self.wrap_borders,
         )
         self.gaussian_config = GaussianConfig(
             n_gaussians=self.n_gaussians,
@@ -691,6 +739,10 @@ class Scenario(BaseScenario):
             damping_coefficient=self.damping_coefficient,
             restoration_strength=self.restoration_strength,
             max_velocity=self.max_velocity,
+            time_delta=self.physics_dt,
+            substeps=self.physics_substeps,
+            max_impulse_magnitude=self.max_impulse_magnitude,
+            velocity_blend=self.velocity_blend,
         )
         self.convergence_config = ConvergenceConfig(
             ideal_outcome_method=_to_ideal_outcome_method(self.ideal_outcome_method),
@@ -702,9 +754,84 @@ class Scenario(BaseScenario):
             minkowski_p=self.minkowski_p,
         )
 
+    def _initialize_rngs(self, device: torch.device) -> None:
+        base_seed = (
+            self.seed
+            if self.seed is not None
+            else random.SystemRandom().randint(0, 2**63 - 1)
+        )
+        self._base_seed = base_seed
+        self._python_rng = random.Random(base_seed)
+        self._torch_generators: Dict[Tuple[str, Optional[int]], torch.Generator] = {}
+        self._torch_generator_order: List[Tuple[str, Optional[int]]] = []
+        self._torch_generator_seeds: Dict[
+            Tuple[str, Optional[int]], int
+        ] = {}
+        self._get_torch_generator(device)
+
+    def _get_torch_generator(self, device: torch.device) -> torch.Generator:
+        key = (device.type, device.index)
+        generator = self._torch_generators.get(key)
+        if generator is None:
+            generator = torch.Generator(device=device)
+            generator_seed = self._python_rng.randrange(0, 2**63 - 1)
+            generator.manual_seed(generator_seed)
+            self._torch_generators[key] = generator
+            self._torch_generator_seeds[key] = generator_seed
+            self._torch_generator_order.append(key)
+        return generator
+
+    def _rewind_rngs(self) -> None:
+        self._python_rng = random.Random(self._base_seed)
+        for key in self._torch_generator_order:
+            generator_seed = self._python_rng.randrange(0, 2**63 - 1)
+            device_type, device_index = key
+            if device_index is None:
+                device = torch.device(device_type)
+            else:
+                device = torch.device(f"{device_type}:{device_index}")
+            generator = torch.Generator(device=device)
+            generator.manual_seed(generator_seed)
+            self._torch_generators[key] = generator
+            self._torch_generator_seeds[key] = generator_seed
+
+    def _torch_uniform(
+        self,
+        shape: Tuple[int, ...],
+        low: float,
+        high: float,
+        device: torch.device,
+        dtype: torch.dtype = torch.float32,
+    ) -> Tensor:
+        generator = self._get_torch_generator(device)
+        rand = torch.rand(
+            shape,
+            device=device,
+            dtype=dtype,
+            generator=generator,
+        )
+        return rand * (high - low) + low
+
+    def _torch_randn(
+        self,
+        shape: Tuple[int, ...],
+        device: torch.device,
+        dtype: torch.dtype = torch.float32,
+    ) -> Tensor:
+        generator = self._get_torch_generator(device)
+        return torch.randn(
+            shape,
+            device=device,
+            dtype=dtype,
+            generator=generator,
+        )
+
     def reset_world_at(self, env_index: int = None):
         device = self.world.device
         batch_dim = self.world.batch_dim
+
+        if env_index is None:
+            self._rewind_rngs()
 
         def _clear_histories(index: Optional[int]) -> None:
             if index is None:
@@ -728,12 +855,20 @@ class Scenario(BaseScenario):
         target_batch = batch_dim if env_index is None else 1
         for agent_idx in range(self.n_agents):
             for gaussian_idx in range(self.n_gaussians):
-                x_samples = torch.zeros(
-                    (target_batch, 1), device=device, dtype=torch.float32
-                ).uniform_(-self.xdim, self.xdim)
-                y_samples = torch.zeros(
-                    (target_batch, 1), device=device, dtype=torch.float32
-                ).uniform_(-self.ydim, self.ydim)
+                x_samples = self._torch_uniform(
+                    (target_batch, 1),
+                    low=-self.xdim,
+                    high=self.xdim,
+                    device=device,
+                    dtype=torch.float32,
+                )
+                y_samples = self._torch_uniform(
+                    (target_batch, 1),
+                    low=-self.ydim,
+                    high=self.ydim,
+                    device=device,
+                    dtype=torch.float32,
+                )
                 new_loc = torch.cat([x_samples, y_samples], dim=-1)
                 if env_index is None:
                     self.locs[agent_idx][gaussian_idx] = new_loc
@@ -750,22 +885,30 @@ class Scenario(BaseScenario):
             n_negative = int(round(ratio * self.n_gaussians))
             n_positive = self.n_gaussians - n_negative
             signs_list = [-1] * n_negative + [1] * n_positive
-            random.shuffle(signs_list)
+            self._python_rng.shuffle(signs_list)
 
             for gaussian_idx, sign in enumerate(signs_list):
                 if env_index is None:
                     self.gaussian_signs[agent_idx][gaussian_idx][:] = sign
                     if self.gaussian_magnitudes_provided is None:
-                        new_magnitude = torch.zeros(
-                            (batch_dim,), device=device, dtype=torch.float32
-                        ).uniform_(0.5, 1.5)
+                        new_magnitude = self._torch_uniform(
+                            (batch_dim,),
+                            low=0.5,
+                            high=1.5,
+                            device=device,
+                            dtype=torch.float32,
+                        )
                         self.gaussian_magnitudes[agent_idx][gaussian_idx][:] = new_magnitude
                 else:
                     self.gaussian_signs[agent_idx][gaussian_idx][env_index] = sign
                     if self.gaussian_magnitudes_provided is None:
-                        new_magnitude = torch.zeros(
-                            (1,), device=device, dtype=torch.float32
-                        ).uniform_(0.5, 1.5)
+                        new_magnitude = self._torch_uniform(
+                            (1,),
+                            low=0.5,
+                            high=1.5,
+                            device=device,
+                            dtype=torch.float32,
+                        )
                         self.gaussian_magnitudes[agent_idx][gaussian_idx][env_index] = new_magnitude[0]
 
         self._refresh_preference_tensors()
@@ -778,21 +921,30 @@ class Scenario(BaseScenario):
             self.min_pdf[env_index] = float("inf")
         self.normalize_pdfs(env_index=env_index, force=True)
 
+        if env_index is None:
+            self._side_plot_geoms_cache = [None] * batch_dim
+        else:
+            self._side_plot_geoms_cache[env_index] = None
+
         # Reset voting agent positions and velocities
         for agent in self._voting_agents:
             idx = agent.scenario_index
             pos_samples = torch.cat(
                 [
-                    torch.zeros(
+                    self._torch_uniform(
                         (batch_dim if env_index is None else 1, 1),
+                        low=-self.agent_xspawn_range,
+                        high=self.agent_xspawn_range,
                         device=device,
                         dtype=torch.float32,
-                    ).uniform_(-self.agent_xspawn_range, self.agent_xspawn_range),
-                    torch.zeros(
+                    ),
+                    self._torch_uniform(
                         (batch_dim if env_index is None else 1, 1),
+                        low=-self.agent_yspawn_range,
+                        high=self.agent_yspawn_range,
                         device=device,
                         dtype=torch.float32,
-                    ).uniform_(-self.agent_yspawn_range, self.agent_yspawn_range),
+                    ),
                 ],
                 dim=-1,
             )
@@ -831,15 +983,24 @@ class Scenario(BaseScenario):
     # ------------------------------------------------------------------
     def _sample_batch(self, agent_index: int, positions: Tensor, norm: bool) -> Tensor:
         positions = positions.to(self.world.device)
-        out_of_bounds = (
-            (positions[:, X] < -self.xdim)
-            | (positions[:, X] > self.xdim)
-            | (positions[:, Y] < -self.ydim)
-            | (positions[:, Y] > self.ydim)
-        )
-        clamped = positions.clone()
-        clamped[:, X].clamp_(-self.world.x_semidim, self.world.x_semidim)
-        clamped[:, Y].clamp_(-self.world.y_semidim, self.world.y_semidim)
+        if self.wrap_borders:
+            out_of_bounds = torch.zeros(
+                positions.shape[0], device=self.world.device, dtype=torch.bool
+            )
+        else:
+            out_of_bounds = (
+                (positions[:, X] < -self.xdim)
+                | (positions[:, X] > self.xdim)
+                | (positions[:, Y] < -self.ydim)
+                | (positions[:, Y] > self.ydim)
+            )
+
+        adjusted = positions.clone()
+        if self.wrap_borders:
+            adjusted = self._wrap_position_tensor(adjusted, self.xdim, self.ydim)
+        else:
+            adjusted[:, X].clamp_(-self.world.x_semidim, self.world.x_semidim)
+            adjusted[:, Y].clamp_(-self.world.y_semidim, self.world.y_semidim)
 
         means = self._gaussian_means[agent_index]  # (G, B, 2)
         signs = self._gaussian_signs_tensor[agent_index]
@@ -847,7 +1008,8 @@ class Scenario(BaseScenario):
         precision = self._gaussian_precisions.unsqueeze(1)  # (G, 1, 2)
         norm_consts = self._gaussian_norm_consts.unsqueeze(1)  # (G, 1)
 
-        diff = clamped.unsqueeze(0) - means
+        diff = adjusted.unsqueeze(0) - means
+        diff = self._wrap_difference_tensor(diff)
         quad = (diff * diff * precision).sum(dim=-1)
         pdf = torch.exp(-0.5 * quad) * norm_consts
         values = (pdf * signs * magnitudes).sum(dim=0)
@@ -896,22 +1058,32 @@ class Scenario(BaseScenario):
         device = self.world.device
         pos = pos.view(-1, self.world.dim_p).to(device)
 
-        out_of_bounds = (
-            (pos[:, X] < -self.xdim)
-            | (pos[:, X] > self.xdim)
-            | (pos[:, Y] < -self.ydim)
-            | (pos[:, Y] > self.ydim)
-        )
-        clamped = pos.clone()
-        clamped[:, X].clamp_(-self.world.x_semidim, self.world.x_semidim)
-        clamped[:, Y].clamp_(-self.world.y_semidim, self.world.y_semidim)
+        if self.wrap_borders:
+            out_of_bounds = torch.zeros(
+                pos.shape[0], device=device, dtype=torch.bool
+            )
+        else:
+            out_of_bounds = (
+                (pos[:, X] < -self.xdim)
+                | (pos[:, X] > self.xdim)
+                | (pos[:, Y] < -self.ydim)
+                | (pos[:, Y] > self.ydim)
+            )
+
+        adjusted = pos.clone()
+        if self.wrap_borders:
+            adjusted = self._wrap_position_tensor(adjusted, self.xdim, self.ydim)
+        else:
+            adjusted[:, X].clamp_(-self.world.x_semidim, self.world.x_semidim)
+            adjusted[:, Y].clamp_(-self.world.y_semidim, self.world.y_semidim)
 
         means = self._gaussian_means[agent_index, :, env_index, :]  # (G, 2)
         signs = self._gaussian_signs_tensor[agent_index, :, env_index]
         magnitudes = self._gaussian_magnitudes_tensor[agent_index, :, env_index]
         precision = self._gaussian_precisions  # (G, 2)
 
-        diff = clamped.unsqueeze(1) - means.unsqueeze(0)
+        diff = adjusted.unsqueeze(1) - means.unsqueeze(0)
+        diff = self._wrap_difference_tensor(diff)
         quad = (diff * diff * precision.unsqueeze(0)).sum(dim=-1)
         pdf = torch.exp(-0.5 * quad) * self._gaussian_norm_consts.unsqueeze(0)
         values = (pdf * signs.unsqueeze(0) * magnitudes.unsqueeze(0)).sum(dim=-1)
@@ -981,16 +1153,24 @@ class Scenario(BaseScenario):
     ) -> Tensor:
         device = self.world.device
         positions = positions.to(device)
-        out_of_bounds = (
-            (positions[:, X] < -self.xdim)
-            | (positions[:, X] > self.xdim)
-            | (positions[:, Y] < -self.ydim)
-            | (positions[:, Y] > self.ydim)
-        )
+        if self.wrap_borders:
+            out_of_bounds = torch.zeros(
+                positions.shape[0], device=device, dtype=torch.bool
+            )
+        else:
+            out_of_bounds = (
+                (positions[:, X] < -self.xdim)
+                | (positions[:, X] > self.xdim)
+                | (positions[:, Y] < -self.ydim)
+                | (positions[:, Y] > self.ydim)
+            )
 
-        clamped = positions.clone()
-        clamped[:, X].clamp_(-self.world.x_semidim, self.world.x_semidim)
-        clamped[:, Y].clamp_(-self.world.y_semidim, self.world.y_semidim)
+        adjusted = positions.clone()
+        if self.wrap_borders:
+            adjusted = self._wrap_position_tensor(adjusted, self.xdim, self.ydim)
+        else:
+            adjusted[:, X].clamp_(-self.world.x_semidim, self.world.x_semidim)
+            adjusted[:, Y].clamp_(-self.world.y_semidim, self.world.y_semidim)
 
         means = self._gaussian_means[agent_index]
         signs = self._gaussian_signs_tensor[agent_index]
@@ -998,7 +1178,8 @@ class Scenario(BaseScenario):
         precision = self._gaussian_precisions.unsqueeze(1)
         norm_consts = self._gaussian_norm_consts.unsqueeze(1)
 
-        diff = clamped.unsqueeze(0) - means  # (G, B, 2)
+        diff = adjusted.unsqueeze(0) - means  # (G, B, 2)
+        diff = self._wrap_difference_tensor(diff)
         quad = (diff * diff * precision).sum(dim=-1)
         pdf = torch.exp(-0.5 * quad) * norm_consts  # (G, B)
         weights = pdf * signs * magnitudes  # (G, B)
@@ -1121,44 +1302,63 @@ class Scenario(BaseScenario):
             # Get current velocity (set by VMAS from actions)
             # This represents the action/impulse that was applied
             action_impulse = agent.state.vel.clone()  # Shape: (batch_dim, 2)
+            if self.max_impulse_magnitude is not None:
+                impulse_norm = torch.linalg.vector_norm(
+                    action_impulse, dim=-1, keepdim=True
+                )
+                clipped_norm = torch.clamp(
+                    impulse_norm,
+                    max=self.max_impulse_magnitude,
+                )
+                impulse_norm = torch.clamp(impulse_norm, min=EPS)
+                action_impulse = action_impulse * (clipped_norm / impulse_norm)
             
             # Get previous velocity (from last step, before ice physics was applied)
             prev_vel = self.prev_velocities[:, agent_idx, :]  # Shape: (batch_dim, 2)
             
-            # Apply ice physics to compute new velocity using core step
-            new_vel = self._apply_ice_physics_step(prev_vel, action_impulse)
+            # Reconstruct pre-VMAS position estimate
+            base_pos = agent.state.pos - action_impulse
+
+            dt = self.physics_dt
+            substeps = self.physics_substeps
+            step_dt = dt / substeps
+
+            new_vel = prev_vel
+            adjusted_pos = base_pos.clone()
             
-            # Adjust position to account for ice physics
-            # VMAS updated position with: pos_new = pos_old + action_impulse
-            # With ice physics, it should be: pos_new = pos_old + new_vel
-            # So we need to adjust: pos_adjusted = pos_current - action_impulse + new_vel
-            # Which simplifies to: pos_adjusted = pos_current + (new_vel - action_impulse)
-            pos_adjustment = new_vel - action_impulse
-            adjusted_pos = agent.state.pos + pos_adjustment
-            
-            # Clamp positions to main plot arena bounds (not world bounds which include side plots)
-            # Account for agent radius to keep agents fully within the arena
+            # Handle border interaction (wrap or constrained)
             max_x = self.xdim - self.agent_radius
             max_y = self.ydim - self.agent_radius
-            
-            # Check if position would go out of bounds before clamping
-            would_hit_x_min = adjusted_pos[:, X] < -max_x
-            would_hit_x_max = adjusted_pos[:, X] > max_x
-            would_hit_y_min = adjusted_pos[:, Y] < -max_y
-            would_hit_y_max = adjusted_pos[:, Y] > max_y
-            
-            # Apply bounce effect when hitting boundaries (reverse and dampen velocity)
-            # Use gentler bounce for smoother zero-gravity feel
-            if would_hit_x_min.any() or would_hit_x_max.any():
-                hit_x = would_hit_x_min | would_hit_x_max
-                new_vel[hit_x, X] *= -0.3  # Reverse and dampen X velocity (gentler bounce)
-            if would_hit_y_min.any() or would_hit_y_max.any():
-                hit_y = would_hit_y_min | would_hit_y_max
-                new_vel[hit_y, Y] *= -0.3  # Reverse and dampen Y velocity (gentler bounce)
-            
-            # Now clamp positions to keep agents within bounds
-            adjusted_pos[:, X].clamp_(-max_x, max_x)
-            adjusted_pos[:, Y].clamp_(-max_y, max_y)
+
+            for _ in range(substeps):
+                new_vel = self._apply_ice_physics_step(
+                    new_vel,
+                    action_impulse,
+                    step_dt,
+                )
+                trial_pos = adjusted_pos + new_vel * step_dt
+
+                if self.wrap_borders:
+                    trial_pos = self._wrap_position_tensor(trial_pos, max_x, max_y)
+                else:
+                    would_hit_x_min = trial_pos[:, X] < -max_x
+                    would_hit_x_max = trial_pos[:, X] > max_x
+                    would_hit_y_min = trial_pos[:, Y] < -max_y
+                    would_hit_y_max = trial_pos[:, Y] > max_y
+
+                    if would_hit_x_min.any() or would_hit_x_max.any():
+                        hit_x = would_hit_x_min | would_hit_x_max
+                        new_vel = new_vel.clone()
+                        new_vel[hit_x, X] *= -0.3
+                    if would_hit_y_min.any() or would_hit_y_max.any():
+                        hit_y = would_hit_y_min | would_hit_y_max
+                        new_vel = new_vel.clone()
+                        new_vel[hit_y, Y] *= -0.3
+
+                    trial_pos[:, X].clamp_(-max_x, max_x)
+                    trial_pos[:, Y].clamp_(-max_y, max_y)
+
+                adjusted_pos = trial_pos
             
             # Directly modify position tensor (set_pos requires batch_index which we don't need here)
             agent.state.pos[:] = adjusted_pos
@@ -1169,20 +1369,90 @@ class Scenario(BaseScenario):
             # Store current velocity as previous for next step
             self.prev_velocities[:, agent_idx, :] = new_vel.clone()
 
-    def _apply_ice_physics_step(self, prev_vel: Tensor, action_impulse: Tensor) -> Tensor:
+    def _apply_ice_physics_step(
+        self,
+        prev_vel: Tensor,
+        action_impulse: Tensor,
+        dt: float,
+    ) -> Tensor:
         """
         Stateless physics core computing new velocity given previous velocity and action impulse.
         """
-        new_vel = prev_vel + action_impulse * self.impulse_strength
-        new_vel = new_vel * self.damping_coefficient
-        restoration_force = -new_vel * self.restoration_strength
-        new_vel = new_vel + restoration_force
+        accel = action_impulse * self.impulse_strength
+        new_vel = prev_vel + accel * dt
+
+        damping_factor = self.damping_coefficient ** dt
+        new_vel = new_vel * damping_factor
+
+        restoration_factor = max(0.0, 1.0 - self.restoration_strength * dt)
+        new_vel = new_vel * restoration_factor
+
+        blend = self.velocity_blend
+        if blend < 1.0:
+            new_vel = prev_vel + (new_vel - prev_vel) * blend
+
         if self.max_velocity is not None:
             vel_magnitude = torch.linalg.vector_norm(new_vel, dim=-1, keepdim=True)
             vel_magnitude_clamped = torch.clamp(vel_magnitude, max=self.max_velocity)
             vel_magnitude = torch.clamp(vel_magnitude, min=1e-8)
             new_vel = new_vel * (vel_magnitude_clamped / vel_magnitude)
         return new_vel
+
+    def _wrap_position_tensor(self, positions: Tensor, max_x: float, max_y: float) -> Tensor:
+        """
+        Wrap positions around the arena bounds when wrap_borders is enabled.
+        Operates in-place on the provided tensor and returns it for convenience.
+        """
+        if not self.wrap_borders:
+            return positions
+
+        if positions.shape[-1] != self.world.dim_p:
+            raise ValueError(
+                f"Expected last dimension of positions to match world dim {self.world.dim_p}, "
+                f"got {positions.shape[-1]}"
+            )
+
+        max_x_val = max(max_x, 0.0)
+        max_y_val = max(max_y, 0.0)
+
+        self._wrap_component_(positions[..., X], max_x_val)
+        self._wrap_component_(positions[..., Y], max_y_val)
+        return positions
+
+    def _wrap_difference_tensor(
+        self,
+        diff: Tensor,
+        max_x: Optional[float] = None,
+        max_y: Optional[float] = None,
+    ) -> Tensor:
+        """
+        Return the minimal toroidal difference given a precomputed diff tensor.
+        """
+        if not self.wrap_borders:
+            return diff
+
+        max_x_val = self.xdim if max_x is None else max_x
+        max_y_val = self.ydim if max_y is None else max_y
+
+        max_x_val = max(max_x_val, 0.0)
+        max_y_val = max(max_y_val, 0.0)
+
+        toroidal = diff.clone()
+        self._wrap_component_(toroidal[..., X], max_x_val)
+        self._wrap_component_(toroidal[..., Y], max_y_val)
+        return toroidal
+
+    @staticmethod
+    def _wrap_component_(component: Tensor, max_val: float) -> None:
+        span = 2.0 * max_val
+        if span <= 0.0:
+            component.clamp_(-max_val, max_val)
+            return
+
+        span_tensor = component.new_tensor(span)
+        offset_tensor = component.new_tensor(max_val)
+        wrapped = torch.remainder(component + offset_tensor, span_tensor) - offset_tensor
+        component.copy_(wrapped)
 
     def _compute_outcome_pos(self, agent_positions: Tensor) -> Tensor:
         """
@@ -1200,7 +1470,24 @@ class Scenario(BaseScenario):
         return aggregation_fn(agent_positions)
 
     def _outcome_mean(self, agent_positions: Tensor) -> Tensor:
-        return agent_positions.mean(dim=0)
+        if not self.wrap_borders:
+            return agent_positions.mean(dim=0)
+
+        reference = agent_positions[0]
+        deltas = agent_positions - reference.unsqueeze(0)
+        deltas = self._wrap_difference_tensor(
+            deltas,
+            max_x=self.xdim - self.agent_radius,
+            max_y=self.ydim - self.agent_radius,
+        )
+        aligned = reference.unsqueeze(0) + deltas
+        mean_pos = aligned.mean(dim=0)
+        mean_pos = self._wrap_position_tensor(
+            mean_pos.clone(),
+            self.xdim - self.agent_radius,
+            self.ydim - self.agent_radius,
+        )
+        return mean_pos
 
     def _outcome_median(self, agent_positions: Tensor) -> Tensor:
         return agent_positions.median(dim=0)[0]
@@ -1212,13 +1499,23 @@ class Scenario(BaseScenario):
         epsilon = 1e-8
         for _ in range(max_iterations):
             diff = agent_positions - outcome_pos.unsqueeze(0)
+            diff = self._wrap_difference_tensor(
+                diff,
+                max_x=self.xdim - self.agent_radius,
+                max_y=self.ydim - self.agent_radius,
+            )
             distances = torch.linalg.vector_norm(diff, dim=-1)
             distances = torch.clamp(distances, min=epsilon)
             weights = 1.0 / distances
             weighted_sum = (agent_positions * weights.unsqueeze(-1)).sum(dim=0)
             weight_sum = weights.sum(dim=0, keepdim=True)
             new_outcome_pos = weighted_sum / weight_sum
-            change = torch.linalg.vector_norm(new_outcome_pos - outcome_pos, dim=-1)
+            change_diff = self._wrap_difference_tensor(
+                new_outcome_pos - outcome_pos,
+                max_x=self.xdim - self.agent_radius,
+                max_y=self.ydim - self.agent_radius,
+            )
+            change = torch.linalg.vector_norm(change_diff, dim=-1)
             if (change < tolerance).all():
                 break
             outcome_pos = new_outcome_pos
@@ -1238,7 +1535,24 @@ class Scenario(BaseScenario):
             weights = self.aggregation_weights  # (batch_dim, n_agents)
         weights = weights.unsqueeze(-1)  # (batch_dim, n_agents, 1)
         agent_positions_t = agent_positions.transpose(0, 1)
+        if self.wrap_borders:
+            reference = agent_positions[0]
+            deltas = agent_positions - reference.unsqueeze(0)
+            deltas = self._wrap_difference_tensor(
+                deltas,
+                max_x=self.xdim - self.agent_radius,
+                max_y=self.ydim - self.agent_radius,
+            )
+            aligned = reference.unsqueeze(0) + deltas
+            agent_positions_t = aligned.transpose(0, 1)
+
         weighted_sum = (agent_positions_t * weights).sum(dim=1)
+        if self.wrap_borders:
+            weighted_sum = self._wrap_position_tensor(
+                weighted_sum.clone(),
+                self.xdim - self.agent_radius,
+                self.ydim - self.agent_radius,
+            )
         return weighted_sum
 
     def _outcome_min(self, agent_positions: Tensor) -> Tensor:
@@ -1292,8 +1606,20 @@ class Scenario(BaseScenario):
         for dim in range(self.world.dim_p):
             perturbed_positions = agent_positions.clone()
             perturbed_positions[agent_index, :, dim] += epsilon
+            if self.wrap_borders:
+                self._wrap_position_tensor(
+                    perturbed_positions[agent_index],
+                    self.xdim - self.agent_radius,
+                    self.ydim - self.agent_radius,
+                )
             perturbed_outcome = self._compute_outcome_pos(perturbed_positions)
-            sensitivity[:, :, dim] = (perturbed_outcome - current_outcome) / epsilon
+            delta = perturbed_outcome - current_outcome
+            delta = self._wrap_difference_tensor(
+                delta,
+                max_x=self.xdim - self.agent_radius,
+                max_y=self.ydim - self.agent_radius,
+            )
+            sensitivity[:, :, dim] = delta / epsilon
 
         return sensitivity
 
@@ -1382,7 +1708,13 @@ class Scenario(BaseScenario):
             return False
         oldest_positions = self.position_history[env_idx][0]
         newest_positions = self.position_history[env_idx][-1]
-        position_changes = torch.linalg.vector_norm(newest_positions - oldest_positions, dim=-1)
+        diff = newest_positions - oldest_positions
+        diff = self._wrap_difference_tensor(
+            diff,
+            max_x=self.xdim - self.agent_radius,
+            max_y=self.ydim - self.agent_radius,
+        )
+        position_changes = torch.linalg.vector_norm(diff, dim=-1)
         max_position_change = position_changes.max().item()
         return max_position_change < self.convergence_threshold
 
@@ -1429,13 +1761,23 @@ class Scenario(BaseScenario):
         epsilon = 1e-8
         for _ in range(max_iterations):
             diff = agent_positions - outcome_pos.unsqueeze(0)
+            diff = self._wrap_difference_tensor(
+                diff,
+                max_x=self.xdim - self.agent_radius,
+                max_y=self.ydim - self.agent_radius,
+            )
             distances = torch.linalg.vector_norm(diff, dim=-1)
             distances = torch.clamp(distances, min=epsilon)
             weights = 1.0 / distances
             weighted_sum = (agent_positions * weights.unsqueeze(-1)).sum(dim=0)
             weight_sum = weights.sum(dim=0, keepdim=True)
             new_outcome_pos = weighted_sum / weight_sum
-            change = torch.linalg.vector_norm(new_outcome_pos - outcome_pos, dim=-1)
+            change_diff = self._wrap_difference_tensor(
+                new_outcome_pos - outcome_pos,
+                max_x=self.xdim - self.agent_radius,
+                max_y=self.ydim - self.agent_radius,
+            )
+            change = torch.linalg.vector_norm(change_diff, dim=-1)
             if (change < tolerance).all():
                 break
             outcome_pos = new_outcome_pos
@@ -1499,13 +1841,15 @@ class Scenario(BaseScenario):
         epsilon = 1e-8
         for _ in range(max_iterations):
             diff = centers - ideal_pos.unsqueeze(0)
+            diff = self._wrap_difference_tensor(diff)
             distances = torch.linalg.vector_norm(diff, dim=-1)
             distances = torch.clamp(distances, min=epsilon)
             weights = 1.0 / distances
             weighted_sum = (centers * weights.unsqueeze(-1)).sum(dim=0)
             weight_sum = weights.sum(dim=0, keepdim=True)
             new_ideal_pos = weighted_sum / weight_sum
-            change = torch.linalg.vector_norm(new_ideal_pos - ideal_pos, dim=-1)
+            change_diff = self._wrap_difference_tensor(new_ideal_pos - ideal_pos)
+            change = torch.linalg.vector_norm(change_diff, dim=-1)
             if (change < tolerance).all():
                 break
             ideal_pos = new_ideal_pos
@@ -1528,13 +1872,23 @@ class Scenario(BaseScenario):
         epsilon = 1e-8
         for _ in range(max_iterations):
             diff = agent_ideals - ideal_pos.unsqueeze(0)
+            diff = self._wrap_difference_tensor(
+                diff,
+                max_x=self.xdim - self.agent_radius,
+                max_y=self.ydim - self.agent_radius,
+            )
             distances = torch.linalg.vector_norm(diff, dim=-1)
             distances = torch.clamp(distances, min=epsilon)
             weights = 1.0 / distances
             weighted_sum = (agent_ideals * weights.unsqueeze(-1)).sum(dim=0)
             weight_sum = weights.sum(dim=0, keepdim=True)
             new_ideal_pos = weighted_sum / weight_sum
-            change = torch.linalg.vector_norm(new_ideal_pos - ideal_pos, dim=-1)
+            change_diff = self._wrap_difference_tensor(
+                new_ideal_pos - ideal_pos,
+                max_x=self.xdim - self.agent_radius,
+                max_y=self.ydim - self.agent_radius,
+            )
+            change = torch.linalg.vector_norm(change_diff, dim=-1)
             if (change < tolerance).all():
                 break
             ideal_pos = new_ideal_pos
@@ -1574,7 +1928,14 @@ class Scenario(BaseScenario):
                 best_responses.append(best_response)
             best_responses = torch.stack(best_responses, dim=0)
             new_ideal_pos = best_responses.mean(dim=0)
-            change = torch.linalg.vector_norm(new_ideal_pos - ideal_pos, dim=-1)
+            change = torch.linalg.vector_norm(
+                self._wrap_difference_tensor(
+                    new_ideal_pos - ideal_pos,
+                    max_x=self.xdim - self.agent_radius,
+                    max_y=self.ydim - self.agent_radius,
+                ),
+                dim=-1,
+            )
             if (change < tolerance).all():
                 break
             ideal_pos = new_ideal_pos
@@ -1599,23 +1960,28 @@ class Scenario(BaseScenario):
 
     def _distance_euclidean(self, pos1: Tensor, pos2: Tensor) -> Tensor:
         diff = pos1 - pos2
+        diff = self._wrap_difference_tensor(diff)
         return torch.linalg.vector_norm(diff, dim=-1)
 
     def _distance_manhattan(self, pos1: Tensor, pos2: Tensor) -> Tensor:
         diff = pos1 - pos2
+        diff = self._wrap_difference_tensor(diff)
         return torch.abs(diff).sum(dim=-1)
 
     def _distance_chebyshev(self, pos1: Tensor, pos2: Tensor) -> Tensor:
         diff = pos1 - pos2
+        diff = self._wrap_difference_tensor(diff)
         return torch.abs(diff).max(dim=-1)[0]
 
     def _distance_minkowski(self, pos1: Tensor, pos2: Tensor) -> Tensor:
         diff = pos1 - pos2
+        diff = self._wrap_difference_tensor(diff)
         p = self.minkowski_p
         return (torch.abs(diff) ** p).sum(dim=-1) ** (1.0 / p)
 
     def _distance_weighted_euclidean(self, pos1: Tensor, pos2: Tensor) -> Tensor:
         diff = pos1 - pos2
+        diff = self._wrap_difference_tensor(diff)
         utility1 = torch.zeros((self.world.batch_dim,), device=self.world.device, dtype=torch.float32)
         utility2 = torch.zeros((self.world.batch_dim,), device=self.world.device, dtype=torch.float32)
         for agent_idx in range(self.n_agents):
@@ -1748,11 +2114,15 @@ class Scenario(BaseScenario):
         for env_idx in range(batch_dim):
             history = self.position_history[env_idx]
             if len(history) >= 2:
-                recent_positions = history[-1]
-                prev_positions = history[-2]
-                change = torch.linalg.vector_norm(
-                    recent_positions - prev_positions, dim=-1
+                recent_positions = history[-1].to(device)
+                prev_positions = history[-2].to(device)
+                delta = recent_positions - prev_positions
+                delta = self._wrap_difference_tensor(
+                    delta,
+                    max_x=self.xdim - self.agent_radius,
+                    max_y=self.ydim - self.agent_radius,
                 )
+                change = torch.linalg.vector_norm(delta, dim=-1)
                 if agent_index < change.shape[0]:
                     position_change[env_idx] = change[agent_index].to(device)
 
@@ -1770,7 +2140,7 @@ class Scenario(BaseScenario):
 
     def density_for_plot(self, env_index):
         def f(x):
-            if self.topology_view == "single":
+            if self.topology_view == TopologyView.SINGLE:
                 # Return only the specified agent's topology
                 return self.sample_single_env(
                     torch.tensor(x, dtype=torch.float32, device=self.world.device),
@@ -1802,58 +2172,32 @@ class Scenario(BaseScenario):
         import matplotlib.pyplot as plt
         
         # Base color-based colormaps from matplotlib
-        base_colormaps = [
-            'Greens', 'Oranges', 'Blues', 'Reds', 'Purples', 
-            'YlOrBr', 'Greys', 'pink', 'copper', 'bone'
+        base_colormap_names = [
+            'Reds', 'Greens', 'Blues', 'Purples', 'Oranges',
+            'YlOrBr', 'pink', 'copper', 'bone', 'Greys'
+        ]
+        base_colormaps = [plt.get_cmap(name) for name in base_colormap_names]
+        
+        # Build custom sequential colormaps anchored around distinct base hues.
+        # Each palette moves from a very light tint to a saturated dark tone for contrast.
+        custom_palettes = [
+            ['#f2f8ff', '#c6dcff', '#8db2ff', '#4a7dff', '#1a43a5'],  # blue
+            ['#fff6f0', '#ffc8b5', '#ff9b82', '#ff6c52', '#d9351f'],  # orange-red
+            ['#f5fff3', '#d1f8c6', '#9de696', '#62c46a', '#2d8139'],  # green
+            ['#fdf0ff', '#ebc0ff', '#cf8cff', '#ac54ff', '#7122b9'],  # purple
+            ['#f0fff8', '#bff2dd', '#8ad7c0', '#4ea693', '#1c6b5c'],  # teal
+            ['#fffde8', '#ffec8f', '#ffd247', '#f7b500', '#b87300'],  # golden yellow
+            ['#fff0f7', '#f5b3d1', '#e178af', '#c43f8c', '#7f1b58'],  # magenta
+            ['#f2f5ff', '#c6cff9', '#8ea3e3', '#566dd0', '#23359c'],  # indigo
+            ['#f4f7f9', '#cbd6de', '#9aaebb', '#687d92', '#3a4a5f'],  # slate
+            ['#fef4f0', '#f2d0c0', '#e0a58b', '#c3715c', '#883d30'],  # copper
+        ]
+        custom_colormaps = [
+            LinearSegmentedColormap.from_list(f"custom_distinct_{i}", colors)
+            for i, colors in enumerate(custom_palettes)
         ]
         
-        # Create additional custom colormaps for more distinct colors
-        custom_colors = [
-            # Teal variations
-            ['#e0f7fa', '#b2ebf2', '#4dd0e1', '#00acc1', '#006064'],
-            # Brown variations
-            ['#efebe9', '#d7ccc8', '#a1887f', '#6d4c41', '#3e2723'],
-            # Lime variations
-            ['#f1f8e9', '#dcedc8', '#aed581', '#689f38', '#33691e'],
-            # Indigo variations
-            ['#e8eaf6', '#c5cae9', '#7986cb', '#3f51b5', '#1a237e'],
-            # Amber variations
-            ['#fff8e1', '#ffecb3', '#ffc107', '#ff8f00', '#e65100'],
-            # Deep Purple variations
-            ['#ede7f6', '#d1c4e9', '#9575cd', '#5e35b1', '#311b92'],
-            # Light Blue variations
-            ['#e1f5fe', '#b3e5fc', '#03a9f4', '#0277bd', '#01579b'],
-            # Deep Orange variations
-            ['#fbe9e7', '#ffccbc', '#ff5722', '#d84315', '#bf360c'],
-            # Cyan variations
-            ['#e0f7fa', '#b2ebf2', '#00bcd4', '#0097a7', '#006064'],
-            # Emerald variations
-            ['#e8f5e9', '#c8e6c9', '#81c784', '#4caf50', '#1b5e20'],
-            # Magenta variations
-            ['#fce4ec', '#f8bbd0', '#f48fb1', '#c2185b', '#880e4f'],
-            # Navy variations
-            ['#e3f2fd', '#90caf9', '#2196f3', '#1565c0', '#0d47a1'],
-            # Olive variations
-            ['#f9fbe7', '#f0f4c3', '#cddc39', '#827717', '#558b2f'],
-            # Maroon variations
-            ['#ffebee', '#ffcdd2', '#e91e63', '#c2185b', '#880e4f'],
-            # Turquoise variations
-            ['#e0f2f1', '#b2dfdb', '#26a69a', '#00695c', '#004d40'],
-        ]
-        
-        # Create custom colormaps from color lists
-        custom_colormaps = []
-        for i, colors in enumerate(custom_colors):
-            cmap_name = f'custom_{i}'
-            custom_colormaps.append(LinearSegmentedColormap.from_list(cmap_name, colors))
-        
-        # Combine base and custom colormaps
-        all_colormaps = []
-        for cmap_name in base_colormaps:
-            all_colormaps.append(plt.get_cmap(cmap_name))
-        all_colormaps.extend(custom_colormaps)
-        
-        return all_colormaps
+        return base_colormaps + custom_colormaps
     
     def _get_color_from_colormap(self, cmap, value=0.75):
         """
@@ -1875,50 +2219,54 @@ class Scenario(BaseScenario):
         Set agent colors to match their topology colormaps.
         Only applies when topology_view is 'overlay' or 'single'.
         """
-        if self.topology_view in ["overlay", "single"]:
-            all_colormaps = self._get_colormaps()
+        all_colormaps = self._get_colormaps()
+        
+        for agent_idx, agent in enumerate(world.agents):
+            if self.topology_view == TopologyView.SINGLE and agent_idx != self.topology_agent_index:
+                continue
             
-            for agent_idx, agent in enumerate(world.agents):
-                if self.topology_view == "overlay":
-                    cmap = all_colormaps[agent_idx % len(all_colormaps)]
-                else:  # single mode
-                    cmap = all_colormaps[self.topology_agent_index % len(all_colormaps)]
-                    # Only color the selected agent in single mode
-                    if agent_idx != self.topology_agent_index:
-                        continue
+            cmap_index = (
+                self.topology_agent_index if self.topology_view == TopologyView.SINGLE else agent_idx
+            )
+            cmap = all_colormaps[cmap_index % len(all_colormaps)]
+            
+            # Get representative color from colormap (use 0.75 for good visibility)
+            rgb = self._get_color_from_colormap(cmap, value=0.75)
+            
+            # Create a custom color wrapper that can be unpacked and indexed
+            # vmas does *self.color[env_index] or *self.color, so we need it to be unpackable
+            # The color should be a tuple/list that can be unpacked with *
+            color_tuple = tuple(rgb)  # Direct tuple of (r, g, b) values
+            
+            # Store as a list that can be indexed per environment
+            # For batching, we'll use the same color for all environments
+            color_list = [color_tuple] * world.batch_dim
+            
+            class ColorWrapper:
+                def __init__(self, color_list):
+                    self.colors = color_list
                 
-                # Get representative color from colormap (use 0.75 for good visibility)
-                rgb = self._get_color_from_colormap(cmap, value=0.75)
+                def __getitem__(self, idx):
+                    # Return tuple that can be unpacked: *color_wrapper[env_index]
+                    return self.colors[idx]
                 
-                # Create a custom color wrapper that can be unpacked and indexed
-                # vmas does *self.color[env_index] or *self.color, so we need it to be unpackable
-                # The color should be a tuple/list that can be unpacked with *
-                color_tuple = tuple(rgb)  # Direct tuple of (r, g, b) values
-                
-                # Store as a list that can be indexed per environment
-                # For batching, we'll use the same color for all environments
-                color_list = [color_tuple] * world.batch_dim
-                
-                class ColorWrapper:
-                    def __init__(self, color_list):
-                        self.colors = color_list
-                    
-                    def __getitem__(self, idx):
-                        # Return tuple that can be unpacked: *color_wrapper[env_index]
-                        return self.colors[idx]
-                    
-                    def __iter__(self):
-                        # Allow unpacking directly: *color_wrapper
-                        # This returns an iterator over the first color (r, g, b)
-                        return iter(self.colors[0])
-                
-                color_wrapper = ColorWrapper(color_list)
-                
-                # Set the color property (vmas uses u_color for agent rendering)
-                if hasattr(agent, 'u_color'):
-                    agent.u_color = color_wrapper
-                elif hasattr(agent, 'color'):
-                    agent.color = color_wrapper
+                def __iter__(self):
+                    # Allow unpacking directly: *color_wrapper
+                    # This returns an iterator over the first color (r, g, b)
+                    return iter(self.colors[0])
+            
+            color_wrapper = ColorWrapper(color_list)
+            
+            # Set the color property (vmas uses u_color for agent rendering)
+            if hasattr(agent, 'u_color'):
+                agent.u_color = color_wrapper
+            elif hasattr(agent, 'color'):
+                agent.color = color_wrapper
+            
+            if hasattr(agent, "sensors") and agent.sensors:
+                for sensor in agent.sensors:
+                    if hasattr(sensor, "_render_color"):
+                        sensor._render_color = color_tuple
 
     def density_for_plot_single_agent(self, env_index, agent_index: int):
         """
@@ -1939,6 +2287,145 @@ class Scenario(BaseScenario):
             )
         return f
 
+    def _get_side_plot_geoms(
+        self,
+        rendering_module,
+        render_function_util,
+        env_index: int,
+    ):
+        if not self.show_side_plots:
+            return ()
+
+        cached = self._side_plot_geoms_cache[env_index]
+        if cached is not None:
+            return cached
+
+        import numpy as np
+
+        geoms = []
+        all_colormaps = self._get_colormaps()
+        side_plot_dim = self.side_plot_size * max(self.xdim, self.ydim)
+        side_plot_range = (side_plot_dim, side_plot_dim)
+        side_plot_half_dim = side_plot_dim / 2
+        positions = self._side_plot_positions(side_plot_half_dim)
+        grid_resolution = 25
+
+        for agent_idx in range(self.n_agents):
+            if agent_idx >= len(positions):
+                break
+
+            cmap = all_colormaps[agent_idx % len(all_colormaps)]
+
+            def make_agent_density_func(agent_idx: int):
+                def f(x, idx=agent_idx):
+                    x_tensor = torch.tensor(
+                        x, dtype=torch.float32, device=self.world.device
+                    )
+                    scale_factor = 1.0 / self.side_plot_size
+                    x_scaled = x_tensor.clone()
+                    if x_scaled.dim() == 1:
+                        x_scaled[0] *= scale_factor
+                        x_scaled[1] *= scale_factor
+                    else:
+                        x_scaled[..., 0] *= scale_factor
+                        x_scaled[..., 1] *= scale_factor
+                    return self.sample_single_env(
+                        x_scaled,
+                        env_index=env_index,
+                        agent_index=idx,
+                    )
+
+                return f
+
+            density_func = make_agent_density_func(agent_idx)
+            x_coords = np.linspace(-side_plot_range[0], side_plot_range[0], grid_resolution + 1)
+            y_coords = np.linspace(-side_plot_range[1], side_plot_range[1], grid_resolution + 1)
+
+            density_values = []
+            for i in range(grid_resolution):
+                for j in range(grid_resolution):
+                    x_center = (x_coords[i] + x_coords[i + 1]) / 2
+                    y_center = (y_coords[j] + y_coords[j + 1]) / 2
+                    density_value = float(density_func([x_center, y_center]))
+                    density_values.append(density_value)
+
+            if density_values:
+                min_density = min(density_values)
+                max_density = max(density_values)
+                density_range = max_density - min_density if max_density > min_density else 1.0
+            else:
+                min_density = 0.0
+                density_range = 1.0
+
+            value_index = 0
+            fallback_used = False
+
+            for i in range(grid_resolution):
+                for j in range(grid_resolution):
+                    x_min = x_coords[i]
+                    x_max = x_coords[i + 1]
+                    y_min = y_coords[j]
+                    y_max = y_coords[j + 1]
+
+                    x_center = (x_min + x_max) / 2
+                    y_center = (y_min + y_max) / 2
+                    density_value = density_values[value_index]
+                    value_index += 1
+
+                    density_normalized = (density_value - min_density) / density_range
+                    density_normalized = max(0.0, min(1.0, density_normalized))
+                    inverted_value = 1.0 - density_normalized
+                    rgba = cmap(inverted_value)
+                    color = (rgba[0], rgba[1], rgba[2])
+                    alpha = self.alpha_plot * (rgba[3] if len(rgba) > 3 else 1.0)
+
+                    rect_vertices = [
+                        (x_min, y_min),
+                        (x_max, y_min),
+                        (x_max, y_max),
+                        (x_min, y_max),
+                    ]
+
+                    try:
+                        from vmas.simulator.rendering import FilledPolygon
+
+                        poly_geom = FilledPolygon(rect_vertices)
+                    except (ImportError, AttributeError):
+                        try:
+                            from vmas.simulator.rendering import make_polygon
+
+                            poly_geom = make_polygon(rect_vertices)
+                        except (ImportError, AttributeError):
+                            agent_geom = render_function_util(
+                                f=make_agent_density_func(agent_idx),
+                                plot_range=side_plot_range,
+                                cmap_alpha=self.alpha_plot,
+                            )
+                            xform = rendering_module.Transform()
+                            agent_geom.add_attr(xform)
+                            xform.set_translation(*positions[agent_idx])
+                            geoms.append(agent_geom)
+                            fallback_used = True
+                            break
+
+                    if fallback_used:
+                        break
+
+                    poly_geom.set_color(*color)
+                    if hasattr(poly_geom, "set_alpha"):
+                        poly_geom.set_alpha(alpha)
+
+                    poly_xform = rendering_module.Transform()
+                    poly_geom.add_attr(poly_xform)
+                    poly_xform.set_translation(*positions[agent_idx])
+                    geoms.append(poly_geom)
+
+                if fallback_used:
+                    break
+
+        self._side_plot_geoms_cache[env_index] = tuple(geoms)
+        return self._side_plot_geoms_cache[env_index]
+
     def extra_render(self, env_index: int = 0):
         from vmas.simulator import rendering
         from vmas.simulator.rendering import render_function_util
@@ -1954,7 +2441,7 @@ class Scenario(BaseScenario):
 
         geoms = []
         
-        if self.topology_view == "overlay":
+        if self.topology_view == TopologyView.OVERLAY:
             # Overlay mode: render each agent's topology with distinct colormaps
             # Note: render_function_util doesn't support custom colormaps per agent,
             # so all heatmaps will use the default colormap. However, agent colors
@@ -1968,7 +2455,7 @@ class Scenario(BaseScenario):
                     cmap_alpha=overlay_alpha,
                 )
                 geoms.append(geom)
-        elif self.topology_view == "single":
+        elif self.topology_view == TopologyView.SINGLE:
             # Single mode: render only the specified agent's topology
             geom = render_function_util(
                 f=self.density_for_plot_single_agent(env_index=env_index, agent_index=self.topology_agent_index),
@@ -1982,164 +2469,25 @@ class Scenario(BaseScenario):
                 f=self.density_for_plot(env_index=env_index),
                 plot_range=(self.xdim, self.ydim),
                 cmap_alpha=self.alpha_plot,
+                cmap_name="gist_earth",
             )
             geoms.append(geom)
 
         # Add individual agent topology plots around the main map
-        if self.show_side_plots:
-            all_colormaps = self._get_colormaps()
-            # Make side plots square by using the maximum dimension
-            # This ensures they match the square aspect ratio of the main plot
-            side_plot_dim = self.side_plot_size * max(self.xdim, self.ydim)
-            side_plot_range = (side_plot_dim, side_plot_dim)
-            side_plot_half_dim = side_plot_dim / 2
-            
-            # Calculate positions for side plots using shared helper
-            positions = self._side_plot_positions(side_plot_half_dim)
-            
-            for agent_idx in range(self.n_agents):
-                if agent_idx >= len(positions):
-                    break
-                
-                # Get agent's colormap
-                cmap = all_colormaps[agent_idx % len(all_colormaps)]
-                
-                # Create a function that samples this agent's topology
-                # The function receives coordinates in the side plot's coordinate system
-                # and needs to map them to the main plot's coordinate system
-                # Use default parameter to capture agent_idx by value in closure
-                def make_agent_density_func(agent_idx):
-                    def f(x, idx=agent_idx):
-                        # x is in side plot coordinates (smaller range)
-                        # Convert to main plot coordinates by scaling
-                        x_tensor = torch.tensor(x, dtype=torch.float32, device=self.world.device)
-                        # Scale from side plot range to main plot range
-                        # Scale factor: 1 / side_plot_size
-                        scale_factor = 1.0 / self.side_plot_size
-                        x_scaled = x_tensor.clone()
-                        if x_scaled.dim() == 1:
-                            x_scaled[0] *= scale_factor
-                            x_scaled[1] *= scale_factor
-                        else:
-                            x_scaled[..., 0] *= scale_factor
-                            x_scaled[..., 1] *= scale_factor
-                        return self.sample_single_env(
-                            x_scaled,
-                            env_index=env_index,
-                            agent_index=idx,
-                        )
-                    return f
-                
-                # Render the agent's topology with their specific colormap
-                # Since render_function_util doesn't support custom colormaps,
-                # we'll create a custom heatmap using FilledPolygon
-                import numpy as np
-                
-                # Create a grid for the side plot
-                side_x_range = side_plot_range[0]
-                side_y_range = side_plot_range[1]
-                grid_resolution = 25  # Number of grid cells per dimension
-                
-                # Sample the density function at grid points and find min/max for normalization
-                density_func = make_agent_density_func(agent_idx)
-                x_coords = np.linspace(-side_x_range, side_x_range, grid_resolution + 1)
-                y_coords = np.linspace(-side_y_range, side_y_range, grid_resolution + 1)
-                
-                # First pass: sample all values to find min/max for proper normalization
-                density_values = []
-                for i in range(grid_resolution):
-                    for j in range(grid_resolution):
-                        x_center = (x_coords[i] + x_coords[i + 1]) / 2
-                        y_center = (y_coords[j] + y_coords[j + 1]) / 2
-                        density_value = float(density_func([x_center, y_center]))
-                        density_values.append(density_value)
-                
-                if density_values:
-                    min_density = min(density_values)
-                    max_density = max(density_values)
-                    density_range = max_density - min_density if max_density > min_density else 1.0
-                else:
-                    min_density = 0.0
-                    max_density = 1.0
-                    density_range = 1.0
-                
-                # Second pass: create colored rectangles
-                idx = 0
-                for i in range(grid_resolution):
-                    for j in range(grid_resolution):
-                        # Get cell center
-                        x_center = (x_coords[i] + x_coords[i + 1]) / 2
-                        y_center = (y_coords[j] + y_coords[j + 1]) / 2
-                        
-                        # Sample density at center
-                        density_value = density_values[idx]
-                        idx += 1
-                        
-                        # Normalize density to [0, 1] for colormap
-                        density_normalized = (density_value - min_density) / density_range
-                        density_normalized = max(0.0, min(1.0, density_normalized))
-                        
-                        # Get color from colormap
-                        rgba = cmap(density_normalized)
-                        # Apply alpha to the color
-                        color = (rgba[0], rgba[1], rgba[2])
-                        alpha = self.alpha_plot * (rgba[3] if len(rgba) > 3 else 1.0)
-                        
-                        # Create rectangle vertices
-                        x_min = x_coords[i]
-                        x_max = x_coords[i + 1]
-                        y_min = y_coords[j]
-                        y_max = y_coords[j + 1]
-                        
-                        rect_vertices = [
-                            (x_min, y_min),
-                            (x_max, y_min),
-                            (x_max, y_max),
-                            (x_min, y_max),
-                        ]
-                        
-                        # Create filled polygon geometry
-                        try:
-                            from vmas.simulator.rendering import FilledPolygon
-                            poly_geom = FilledPolygon(rect_vertices)
-                        except (ImportError, AttributeError):
-                            # Fallback: try make_polygon or create manually
-                            try:
-                                from vmas.simulator.rendering import make_polygon
-                                poly_geom = make_polygon(rect_vertices)
-                            except (ImportError, AttributeError):
-                                # Last resort: use render_function_util without custom colormap
-                                agent_geom = render_function_util(
-                                    f=make_agent_density_func(agent_idx),
-                                    plot_range=side_plot_range,
-                                    cmap_alpha=self.alpha_plot,
-                                )
-                                xform = rendering.Transform()
-                                agent_geom.add_attr(xform)
-                                xform.set_translation(*positions[agent_idx])
-                                geoms.append(agent_geom)
-                                break
-                        
-                        # Set color (FilledPolygon doesn't support set_alpha, so we apply alpha to color if possible)
-                        poly_geom.set_color(*color)
-                        # Try to set alpha if the method exists, otherwise skip
-                        if hasattr(poly_geom, 'set_alpha'):
-                            poly_geom.set_alpha(alpha)
-                        
-                        # Add transform for positioning
-                        poly_xform = rendering.Transform()
-                        poly_geom.add_attr(poly_xform)
-                        poly_xform.set_translation(*positions[agent_idx])
-                        geoms.append(poly_geom)
+        geoms.extend(self._get_side_plot_geoms(rendering, render_function_util, env_index))
 
         # Communication lines
         for i, agent1 in enumerate(self.world.agents):
             for j, agent2 in enumerate(self.world.agents):
                 if j <= i:
                     continue
-                agent_dist = torch.linalg.vector_norm(
-                    agent1.state.pos - agent2.state.pos, dim=-1
+                diff = agent1.state.pos - agent2.state.pos
+                diff = self._wrap_difference_tensor(
+                    diff,
+                    max_x=self.xdim - self.agent_radius,
+                    max_y=self.ydim - self.agent_radius,
                 )
+                agent_dist = torch.linalg.vector_norm(diff, dim=-1)
                 if agent_dist[env_index] <= self.comms_range:
                     color = Color.BLACK.value
                     line = rendering.Line(
@@ -2264,9 +2612,9 @@ if __name__ == "__main__":
         continuous_actions=True,
         max_steps=500,
         # Scenario specific arguments
-        n_agents=3,
+        n_agents=4,
         shared_rew=False,
-        topology_view="overlay",
+        topology_view="average",
         topology_agent_index=0,
         aggregation_method="mean",
         show_side_plots=True,
@@ -2274,19 +2622,21 @@ if __name__ == "__main__":
         side_plot_spacing=0.4,
         side_plot_padding=2.0,  # Increase if plots are still cropped (try 2.5 or 3.0)
         border_width=0.2,  # Spacing/gap between main plot and side plots (creates blank space)
+        wrap_borders=False,
         # Convergence detection parameters
         convergence_threshold=0.01,
         convergence_window=10,
         equilibrium_check_interval=5,
+        seed=1234,
         # aggregation_weights=None,
         # alpha_plot=0.5,
     )
 
     for i in range(500):
-        # Generate random actions: list of tensors, one per agent
+        # Generate reproducible actions from the scenario RNG: list of tensors, one per agent
         # Each tensor has shape (num_envs, action_dim) = (1, 2) for 2D velocity
         actions = [
-            torch.randn((1, 2), device=env.device) * 0.1
+            env.scenario._torch_randn((1, 2), device=env.device) * 0.1
             for _ in range(env.n_agents)
         ]
         obs, rews, dones, infos = env.step(actions)
