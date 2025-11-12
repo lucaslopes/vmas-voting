@@ -14,12 +14,14 @@ with private (unknown) preference distributions. The 2D case serves as a proof-o
 decentralized agents can discover optimal collective decisions through local interactions.
 """
 
-from typing import Callable, Dict
+from typing import Callable, Dict, Optional, Tuple, List
 import random
 
 import torch
 from torch import Tensor
 from torch.distributions import MultivariateNormal
+from dataclasses import dataclass
+from enum import Enum
 
 import vmas
 from vmas.simulator.core import Agent, Entity, Line, Sphere, World, Landmark
@@ -28,185 +30,141 @@ from vmas.simulator.sensors import Lidar
 from vmas.simulator.utils import Color, ScenarioUtils, X, Y
 
 
+class TopologyView(Enum):
+    AVERAGE = "average"
+    SINGLE = "single"
+    OVERLAY = "overlay"
+
+
+class AggregationMethod(Enum):
+    MEAN = "mean"
+    CENTROID = "centroid"
+    MEDIAN = "median"
+    GEOMETRIC_MEDIAN = "geometric_median"
+    WEIGHTED_MEAN = "weighted_mean"
+    MIN = "min"
+    MAX = "max"
+
+
+class IdealOutcomeMethod(Enum):
+    MAXIMIN = "maximin"
+    MINIMAX_DISTANCE = "minimax_distance"
+    MINIMAX_REGRET = "minimax_regret"
+    SOCIAL_WELFARE = "social_welfare"
+    NASH = "nash"
+    GEOMETRIC_MEDIAN = "geometric_median"
+    CENTROID = "centroid"
+    MEDIAN = "median"
+
+
+class DistanceMethod(Enum):
+    EUCLIDEAN = "euclidean"
+    MANHATTAN = "manhattan"
+    WEIGHTED_EUCLIDEAN = "weighted_euclidean"
+    CHEBYSHEV = "chebyshev"
+    MINKOWSKI = "minkowski"
+
+
+@dataclass
+class WorldConfig:
+    n_agents: int
+    shared_rew: bool
+    comms_range: float
+    lidar_range: float
+    agent_radius: float
+    xdim: float
+    ydim: float
+    grid_spacing: float
+    collisions: bool
+    spawn_same_pos: bool
+    norm: bool
+
+
+@dataclass
+class GaussianConfig:
+    n_gaussians: int
+    cov: float | List[float]
+    negative_gaussian_ratio: float | List[float]
+    gaussian_magnitudes_provided: Optional[torch.Tensor]
+
+
+@dataclass
+class VisualizationConfig:
+    topology_view: TopologyView
+    topology_agent_index: int
+    show_side_plots: bool
+    side_plot_size: float
+    side_plot_spacing: float
+    side_plot_padding: float
+    border_width: float
+    show_outcome_point: bool
+    show_outcome_path: bool
+    outcome_path_max_length: Optional[int]
+    alpha_plot: float
+
+
+@dataclass
+class AggregationConfig:
+    method: AggregationMethod
+    weights: Optional[torch.Tensor]
+
+
+@dataclass
+class PhysicsConfig:
+    enabled: bool
+    impulse_strength: float
+    damping_coefficient: float
+    restoration_strength: float
+    max_velocity: Optional[float]
+
+
+@dataclass
+class ConvergenceConfig:
+    ideal_outcome_method: IdealOutcomeMethod
+    show_ideal_outcome: bool
+    convergence_threshold: float
+    convergence_window: int
+    equilibrium_check_interval: int
+    distance_method: DistanceMethod
+    minkowski_p: float
+
+
+def _to_topology_view(value: str) -> TopologyView:
+    try:
+        return TopologyView(value)
+    except ValueError:
+        supported = [e.value for e in TopologyView]
+        raise ValueError(f"Unsupported topology_view: {value}. Supported views: {supported}")
+
+
+def _to_aggregation_method(value: str) -> AggregationMethod:
+    try:
+        return AggregationMethod(value)
+    except ValueError:
+        supported = [e.value for e in AggregationMethod]
+        raise ValueError(f"Unsupported aggregation_method: {value}. Supported methods: {supported}")
+
+
+def _to_ideal_outcome_method(value: str) -> IdealOutcomeMethod:
+    try:
+        return IdealOutcomeMethod(value)
+    except ValueError:
+        supported = [e.value for e in IdealOutcomeMethod]
+        raise ValueError(f"Unsupported ideal_outcome_method: {value}. Supported methods: {supported}")
+
+
+def _to_distance_method(value: str) -> DistanceMethod:
+    try:
+        return DistanceMethod(value)
+    except ValueError:
+        supported = [e.value for e in DistanceMethod]
+        raise ValueError(f"Unsupported distance_method: {value}. Supported methods: {supported}")
+
+
 class Scenario(BaseScenario):
     def make_world(self, batch_dim: int, device: torch.device, **kwargs):
-        self.n_agents = kwargs.pop("n_agents", 3)
-        self.shared_rew = kwargs.pop("shared_rew", False)
-
-        self.comms_range = kwargs.pop("comms_range", 0.0)
-        self.lidar_range = kwargs.pop("lidar_range", 0.2)
-        self.agent_radius = kwargs.pop("agent_radius", 0.025)
-        self.xdim = kwargs.pop("xdim", 1)
-        self.ydim = kwargs.pop("ydim", 1)
-        self.grid_spacing = kwargs.pop("grid_spacing", 0.05)
-
-        self.n_gaussians = kwargs.pop("n_gaussians", 3)
-        self.cov = kwargs.pop("cov", 0.05)
-        self.collisions = kwargs.pop("collisions", True)
-        self.spawn_same_pos = kwargs.pop("spawn_same_pos", False)
-        self.norm = kwargs.pop("norm", True)
-        
-        # Negative Gaussian parameters
-        self.negative_gaussian_ratio = kwargs.pop("negative_gaussian_ratio", 0.3)
-        # Validate negative_gaussian_ratio
-        if isinstance(self.negative_gaussian_ratio, (int, float)):
-            if not (0.0 <= self.negative_gaussian_ratio <= 1.0):
-                raise ValueError(f"negative_gaussian_ratio must be in [0, 1], got {self.negative_gaussian_ratio}")
-        elif isinstance(self.negative_gaussian_ratio, list):
-            if len(self.negative_gaussian_ratio) != self.n_agents:
-                raise ValueError(
-                    f"negative_gaussian_ratio list must have length {self.n_agents}, "
-                    f"got {len(self.negative_gaussian_ratio)}"
-                )
-            if not all(0.0 <= r <= 1.0 for r in self.negative_gaussian_ratio):
-                raise ValueError("All values in negative_gaussian_ratio list must be in [0, 1]")
-        else:
-            raise ValueError(
-                f"negative_gaussian_ratio must be float or list, got {type(self.negative_gaussian_ratio)}"
-            )
-        
-        # Gaussian magnitudes parameter
-        gaussian_magnitudes = kwargs.pop("gaussian_magnitudes", None)
-        if gaussian_magnitudes is not None:
-            # Validate shape
-            if isinstance(gaussian_magnitudes, torch.Tensor):
-                if gaussian_magnitudes.dim() == 2:
-                    if gaussian_magnitudes.shape != (self.n_agents, self.n_gaussians):
-                        raise ValueError(
-                            f"gaussian_magnitudes must have shape ({self.n_agents}, {self.n_gaussians}), "
-                            f"got {gaussian_magnitudes.shape}"
-                        )
-                    # Expand to batch dimension
-                    self.gaussian_magnitudes_provided = gaussian_magnitudes.unsqueeze(-1).expand(-1, -1, batch_dim)
-                elif gaussian_magnitudes.dim() == 3:
-                    if gaussian_magnitudes.shape != (self.n_agents, self.n_gaussians, batch_dim):
-                        raise ValueError(
-                            f"gaussian_magnitudes must have shape ({self.n_agents}, {self.n_gaussians}, {batch_dim}), "
-                            f"got {gaussian_magnitudes.shape}"
-                        )
-                    self.gaussian_magnitudes_provided = gaussian_magnitudes
-                else:
-                    raise ValueError("gaussian_magnitudes must be 2D or 3D tensor")
-            else:
-                # Convert list/array to tensor
-                gaussian_magnitudes = torch.tensor(gaussian_magnitudes, device=device, dtype=torch.float32)
-                if gaussian_magnitudes.dim() == 2:
-                    if gaussian_magnitudes.shape != (self.n_agents, self.n_gaussians):
-                        raise ValueError(
-                            f"gaussian_magnitudes must have shape ({self.n_agents}, {self.n_gaussians}), "
-                            f"got {gaussian_magnitudes.shape}"
-                        )
-                    self.gaussian_magnitudes_provided = gaussian_magnitudes.unsqueeze(-1).expand(-1, -1, batch_dim)
-                else:
-                    raise ValueError("gaussian_magnitudes must be 2D array/list or tensor")
-        else:
-            self.gaussian_magnitudes_provided = None
-        
-        # Topology visualization parameters
-        self.topology_view = kwargs.pop("topology_view", "average")
-        supported_views = ["average", "single", "overlay"]
-        if self.topology_view not in supported_views:
-            raise ValueError(
-                f"Unsupported topology_view: {self.topology_view}. "
-                f"Supported views: {supported_views}"
-            )
-        
-        self.topology_agent_index = kwargs.pop("topology_agent_index", 0)
-        if not isinstance(self.topology_agent_index, int):
-            raise ValueError("topology_agent_index must be an integer")
-        if self.topology_agent_index < 0 or self.topology_agent_index >= self.n_agents:
-            raise ValueError(
-                f"topology_agent_index must be in range [0, {self.n_agents}), "
-                f"got {self.topology_agent_index}"
-            )
-        
-        # Side plots for individual agent topologies
-        self.show_side_plots = kwargs.pop("show_side_plots", True)
-        self.side_plot_size = kwargs.pop("side_plot_size", 0.2)  # Size relative to main plot (20% default)
-        self.side_plot_spacing = kwargs.pop("side_plot_spacing", 0.1)  # Spacing from main plot edges
-        self.side_plot_padding = kwargs.pop("side_plot_padding", 1.2)  # Padding factor for viewport (1.2 = 20% extra, 2.0 = 100% extra)
-        
-        # Spacing between main plot and side plots (creates blank space)
-        self.border_width = kwargs.pop("border_width", 0.03)  # Spacing/gap between main plot and side plots (reduced for tighter layout)
-        
-        # Aggregation method for computing outcome position
-        self.aggregation_method = kwargs.pop("aggregation_method", "mean")
-        supported_methods = ["mean", "centroid", "median", "geometric_median", "weighted_mean", "min", "max"]
-        if self.aggregation_method not in supported_methods:
-            raise ValueError(
-                f"Unsupported aggregation_method: {self.aggregation_method}. "
-                f"Supported methods: {supported_methods}"
-            )
-        
-        # Handle weights for weighted_mean
-        if self.aggregation_method == "weighted_mean":
-            aggregation_weights = kwargs.pop("aggregation_weights", None)
-            if aggregation_weights is None:
-                # Default to uniform weights, expand to batch dimension
-                uniform_weights = torch.ones(self.n_agents, device=device, dtype=torch.float32) / self.n_agents
-                self.aggregation_weights = uniform_weights.unsqueeze(0).expand(batch_dim, -1)
-            else:
-                # Convert to tensor if needed and ensure correct shape
-                if not isinstance(aggregation_weights, torch.Tensor):
-                    aggregation_weights = torch.tensor(aggregation_weights, device=device, dtype=torch.float32)
-                # Ensure shape is (n_agents,) or (batch_dim, n_agents)
-                if aggregation_weights.dim() == 1:
-                    if len(aggregation_weights) != self.n_agents:
-                        raise ValueError(f"aggregation_weights must have length {self.n_agents}, got {len(aggregation_weights)}")
-                    # Expand to batch dimension if needed
-                    self.aggregation_weights = aggregation_weights.unsqueeze(0).expand(batch_dim, -1)
-                elif aggregation_weights.dim() == 2:
-                    if aggregation_weights.shape != (batch_dim, self.n_agents):
-                        raise ValueError(
-                            f"aggregation_weights must have shape ({batch_dim}, {self.n_agents}), "
-                            f"got {aggregation_weights.shape}"
-                        )
-                    self.aggregation_weights = aggregation_weights
-                else:
-                    raise ValueError("aggregation_weights must be 1D or 2D tensor")
-                # Normalize weights to sum to 1 for each batch dimension
-                self.aggregation_weights = self.aggregation_weights / self.aggregation_weights.sum(dim=-1, keepdim=True)
-        else:
-            self.aggregation_weights = None
-        
-        # Outcome visualization parameters
-        self.show_outcome_point = kwargs.pop("show_outcome_point", True)
-        self.show_outcome_path = kwargs.pop("show_outcome_path", True)
-        self.outcome_path_max_length = kwargs.pop("outcome_path_max_length", None)
-        
-        # Ice-like movement physics parameters (zero-gravity walking feel)
-        self.ice_physics_enabled = kwargs.pop("ice_physics_enabled", True)
-        self.impulse_strength = kwargs.pop("impulse_strength", 0.4)  # Multiplier for action impulses (lower = smoother, less immediate)
-        self.damping_coefficient = kwargs.pop("damping_coefficient", 0.98)  # Friction (0.0-1.0, higher = less friction, more floaty)
-        self.restoration_strength = kwargs.pop("restoration_strength", 0.01)  # Force pulling velocity toward zero (lower = smoother drift)
-        self.max_velocity = kwargs.pop("max_velocity", None)  # Optional max velocity limit
-        
-        # Ideal outcome calculation parameters
-        self.ideal_outcome_method = kwargs.pop("ideal_outcome_method", "maximin")
-        supported_ideal_methods = ["maximin", "minimax_distance", "minimax_regret", "social_welfare", "nash", "geometric_median", "centroid", "median"]
-        if self.ideal_outcome_method not in supported_ideal_methods:
-            raise ValueError(
-                f"Unsupported ideal_outcome_method: {self.ideal_outcome_method}. "
-                f"Supported methods: {supported_ideal_methods}"
-            )
-        
-        # Distance function parameters for price of anarchy
-        self.distance_method = kwargs.pop("distance_method", "euclidean")
-        supported_distance_methods = ["euclidean", "manhattan", "weighted_euclidean", "chebyshev", "minkowski"]
-        if self.distance_method not in supported_distance_methods:
-            raise ValueError(
-                f"Unsupported distance_method: {self.distance_method}. "
-                f"Supported methods: {supported_distance_methods}"
-            )
-        self.minkowski_p = kwargs.pop("minkowski_p", 2.0)  # Parameter for Minkowski distance
-        
-        # Ideal outcome visualization parameters
-        self.show_ideal_outcome = kwargs.pop("show_ideal_outcome", True)
-        
-        # Convergence detection parameters for Nash equilibrium
-        self.convergence_threshold = kwargs.pop("convergence_threshold", 0.01)  # Maximum position change to consider converged
-        self.convergence_window = kwargs.pop("convergence_window", 10)  # Number of steps to check for stability
-        self.equilibrium_check_interval = kwargs.pop("equilibrium_check_interval", 5)  # How often to check for equilibrium
+        # Parse and validate all kwargs into structured configs while preserving existing attributes
+        self._parse_kwargs_to_configs(batch_dim=batch_dim, device=device, kwargs=kwargs)
         
         ScenarioUtils.check_kwargs_consumed(kwargs)
 
@@ -259,143 +217,16 @@ class Scenario(BaseScenario):
             x_semidim=self.x_semidim,
             y_semidim=self.y_semidim,
         )
-        # Entity filter for Lidar: only include voting agents (first n_agents)
-        # This excludes viewport anchor agents which have collide=False and would cause assertion errors
-        voting_agent_names = {f"agent_{i}" for i in range(self.n_agents)}
-        entity_filter_agents: Callable[[Entity], bool] = lambda e: (
-            isinstance(e, Agent) and e.name in voting_agent_names
-        )
-        for i in range(self.n_agents):
-            agent = Agent(
-                name=f"agent_{i}",
-                render_action=True,
-                collide=self.collisions,
-                shape=Sphere(radius=self.agent_radius),
-                sensors=(
-                    [
-                        Lidar(
-                            world,
-                            angle_start=0.05,
-                            angle_end=2 * torch.pi + 0.05,
-                            n_rays=12,
-                            max_range=self.lidar_range,
-                            entity_filter=entity_filter_agents,
-                        ),
-                    ]
-                    if self.collisions
-                    else None
-                ),
-            )
-
-            world.add_agent(agent)
+        # Create voting agents
+        self._create_voting_agents(world)
 
         # Add invisible viewport anchor agents at far corners to force the viewer to zoom out
         # VMAS viewer adapts to agent positions, so we need agents (not landmarks) at the extents
-        if self.show_side_plots:
-            # Compute exact extent needed for side plots (without excessive padding)
-            # We want just enough zoom to see all side plots, not maximum zoom
-            anchors_max_x, anchors_max_y = self._calculate_side_plot_extents()
-            anchors_extent = max(anchors_max_x, anchors_max_y)
-            # Add only a minimal margin (2-3%) to ensure side plots are fully visible
-            # Don't use side_plot_padding here as that's for world bounds, not viewport
-            anchors_extent *= 1.1  # 3% margin for minimal padding
-            
-            # Store extent for later use
-            self.viewport_extent = anchors_extent
-            
-            # Four corners to expand the viewer bounds
-            anchor_positions = [
-                (-anchors_extent, -anchors_extent),
-                (-anchors_extent, anchors_extent),
-                (anchors_extent, -anchors_extent),
-                (anchors_extent, anchors_extent),
-            ]
-            
-            self.viewport_anchor_agents = []
-            for idx, (ax, ay) in enumerate(anchor_positions):
-                # Create invisible agent with tiny radius and fully transparent color
-                anchor_agent = Agent(
-                    name=f"viewport_anchor_{idx}",
-                    render_action=False,
-                    collide=False,
-                    shape=Sphere(radius=1e-6),
-                )
-                world.add_agent(anchor_agent)
-                self.viewport_anchor_agents.append(anchor_agent)
-                
-                # Set position for each environment index explicitly
-                pos = torch.tensor([ax, ay], device=device, dtype=torch.float32)
-                for env_idx in range(batch_dim):
-                    anchor_agent.set_pos(pos.unsqueeze(0), batch_index=env_idx)
-        else:
-            self.viewport_anchor_agents = []
-            self.viewport_extent = None
+        self._create_viewport_anchors(world, batch_dim=batch_dim, device=device)
 
-        # Per-agent Gaussian structures: locs[agent_idx][gaussian_idx]
-        self.locs = [
-            [
-                torch.zeros((batch_dim, world.dim_p), device=device, dtype=torch.float32)
-                for _ in range(self.n_gaussians)
-            ]
-            for _ in range(self.n_agents)
-        ]
-        # Per-agent covariance matrices: cov_matrices[agent_idx][gaussian_idx]
-        self.cov_matrices = [
-            [
-                torch.tensor(
-                    [[cov, 0], [0, cov]], dtype=torch.float32, device=device
-                ).expand(batch_dim, world.dim_p, world.dim_p)
-                for cov in self.covs
-            ]
-            for _ in range(self.n_agents)
-        ]
-        
-        # Initialize Gaussian signs and magnitudes
-        # Signs: +1 for positive (peaks), -1 for negative (valleys)
-        self.gaussian_signs = []
-        self.gaussian_magnitudes = []
-        
-        for agent_idx in range(self.n_agents):
-            # Determine ratio for this agent
-            if isinstance(self.negative_gaussian_ratio, (int, float)):
-                ratio = self.negative_gaussian_ratio
-            else:
-                ratio = self.negative_gaussian_ratio[agent_idx]
-            
-            # Randomly assign signs based on ratio
-            n_negative = int(round(ratio * self.n_gaussians))
-            n_positive = self.n_gaussians - n_negative
-            
-            # Create list of signs: -1 for negative, +1 for positive
-            signs_list = [-1] * n_negative + [1] * n_positive
-            # Shuffle to randomize which Gaussians are negative
-            random.shuffle(signs_list)
-            
-            # Convert to tensors (one per Gaussian, matching batch dimension)
-            agent_signs = []
-            agent_magnitudes = []
-            
-            for gaussian_idx in range(self.n_gaussians):
-                sign = signs_list[gaussian_idx]
-                # Store sign as tensor matching batch dimension
-                sign_tensor = torch.full(
-                    (batch_dim,), sign, device=device, dtype=torch.float32
-                )
-                agent_signs.append(sign_tensor)
-                
-                # Initialize magnitude
-                if self.gaussian_magnitudes_provided is not None:
-                    # Use provided magnitudes
-                    magnitude = self.gaussian_magnitudes_provided[agent_idx, gaussian_idx, :]  # (batch_dim,)
-                else:
-                    # Generate random magnitude in range [0.5, 1.5]
-                    magnitude = torch.zeros(
-                        (batch_dim,), device=device, dtype=torch.float32
-                    ).uniform_(0.5, 1.5)
-                agent_magnitudes.append(magnitude)
-            
-            self.gaussian_signs.append(agent_signs)
-            self.gaussian_magnitudes.append(agent_magnitudes)
+        # Initialize Gaussian structures and parameters
+        self._init_gaussian_structures(world=world, batch_dim=batch_dim, device=device)
+        self._init_gaussian_signs_and_magnitudes(batch_dim=batch_dim, device=device)
         
         # Set agent colors to match their topology colormaps
         self._set_agent_colors(world, device)
@@ -441,6 +272,240 @@ class Scenario(BaseScenario):
         )
 
         return world
+
+    def _create_voting_agents(self, world: World) -> None:
+        voting_agent_names = {f"agent_{i}" for i in range(self.n_agents)}
+        entity_filter_agents: Callable[[Entity], bool] = lambda e: (
+            isinstance(e, Agent) and e.name in voting_agent_names
+        )
+        for i in range(self.n_agents):
+            agent = Agent(
+                name=f"agent_{i}",
+                render_action=True,
+                collide=self.collisions,
+                shape=Sphere(radius=self.agent_radius),
+                sensors=(
+                    [
+                        Lidar(
+                            world,
+                            angle_start=0.05,
+                            angle_end=2 * torch.pi + 0.05,
+                            n_rays=12,
+                            max_range=self.lidar_range,
+                            entity_filter=entity_filter_agents,
+                        ),
+                    ]
+                    if self.collisions
+                    else None
+                ),
+            )
+            world.add_agent(agent)
+
+    def _create_viewport_anchors(self, world: World, batch_dim: int, device: torch.device) -> None:
+        if self.show_side_plots:
+            anchors_max_x, anchors_max_y = self._calculate_side_plot_extents()
+            anchors_extent = max(anchors_max_x, anchors_max_y) * 1.1
+            self.viewport_extent = anchors_extent
+            anchor_positions = [
+                (-anchors_extent, -anchors_extent),
+                (-anchors_extent, anchors_extent),
+                (anchors_extent, -anchors_extent),
+                (anchors_extent, anchors_extent),
+            ]
+            self.viewport_anchor_agents = []
+            for idx, (ax, ay) in enumerate(anchor_positions):
+                anchor_agent = Agent(
+                    name=f"viewport_anchor_{idx}",
+                    render_action=False,
+                    collide=False,
+                    shape=Sphere(radius=1e-6),
+                )
+                world.add_agent(anchor_agent)
+                self.viewport_anchor_agents.append(anchor_agent)
+                pos = torch.tensor([ax, ay], device=device, dtype=torch.float32)
+                for env_idx in range(batch_dim):
+                    anchor_agent.set_pos(pos.unsqueeze(0), batch_index=env_idx)
+        else:
+            self.viewport_anchor_agents = []
+            self.viewport_extent = None
+
+    def _init_gaussian_structures(self, world: World, batch_dim: int, device: torch.device) -> None:
+        self.locs = [
+            [
+                torch.zeros((batch_dim, world.dim_p), device=device, dtype=torch.float32)
+                for _ in range(self.n_gaussians)
+            ]
+            for _ in range(self.n_agents)
+        ]
+        self.cov_matrices = [
+            [
+                torch.tensor(
+                    [[cov, 0], [0, cov]], dtype=torch.float32, device=device
+                ).expand(batch_dim, world.dim_p, world.dim_p)
+                for cov in self.covs
+            ]
+            for _ in range(self.n_agents)
+        ]
+
+    def _init_gaussian_signs_and_magnitudes(self, batch_dim: int, device: torch.device) -> None:
+        self.gaussian_signs = []
+        self.gaussian_magnitudes = []
+        for agent_idx in range(self.n_agents):
+            ratio = self.negative_gaussian_ratio if isinstance(self.negative_gaussian_ratio, (int, float)) else self.negative_gaussian_ratio[agent_idx]
+            n_negative = int(round(ratio * self.n_gaussians))
+            n_positive = self.n_gaussians - n_negative
+            signs_list = [-1] * n_negative + [1] * n_positive
+            random.shuffle(signs_list)
+            agent_signs = []
+            agent_magnitudes = []
+            for gaussian_idx in range(self.n_gaussians):
+                sign = signs_list[gaussian_idx]
+                sign_tensor = torch.full((batch_dim,), sign, device=device, dtype=torch.float32)
+                agent_signs.append(sign_tensor)
+                if self.gaussian_magnitudes_provided is not None:
+                    magnitude = self.gaussian_magnitudes_provided[agent_idx, gaussian_idx, :]
+                else:
+                    magnitude = torch.zeros((batch_dim,), device=device, dtype=torch.float32).uniform_(0.5, 1.5)
+                agent_magnitudes.append(magnitude)
+            self.gaussian_signs.append(agent_signs)
+            self.gaussian_magnitudes.append(agent_magnitudes)
+
+    def _parse_kwargs_to_configs(self, batch_dim: int, device: torch.device, kwargs: Dict):
+        # Core world parameters
+        self.n_agents = kwargs.pop("n_agents", 3)
+        self.shared_rew = kwargs.pop("shared_rew", False)
+        self.comms_range = kwargs.pop("comms_range", 0.0)
+        self.lidar_range = kwargs.pop("lidar_range", 0.2)
+        self.agent_radius = kwargs.pop("agent_radius", 0.025)
+        self.xdim = kwargs.pop("xdim", 1)
+        self.ydim = kwargs.pop("ydim", 1)
+        self.grid_spacing = kwargs.pop("grid_spacing", 0.05)
+        self.collisions = kwargs.pop("collisions", True)
+        self.spawn_same_pos = kwargs.pop("spawn_same_pos", False)
+        self.norm = kwargs.pop("norm", True)
+
+        # Gaussian parameters
+        self.n_gaussians = kwargs.pop("n_gaussians", 3)
+        self.cov = kwargs.pop("cov", 0.05)
+        self.negative_gaussian_ratio = kwargs.pop("negative_gaussian_ratio", 0.3)
+        if isinstance(self.negative_gaussian_ratio, (int, float)):
+            if not (0.0 <= self.negative_gaussian_ratio <= 1.0):
+                raise ValueError(f"negative_gaussian_ratio must be in [0, 1], got {self.negative_gaussian_ratio}")
+        elif isinstance(self.negative_gaussian_ratio, list):
+            if len(self.negative_gaussian_ratio) != self.n_agents:
+                raise ValueError(
+                    f"negative_gaussian_ratio list must have length {self.n_agents}, "
+                    f"got {len(self.negative_gaussian_ratio)}"
+                )
+            if not all(0.0 <= r <= 1.0 for r in self.negative_gaussian_ratio):
+                raise ValueError("All values in negative_gaussian_ratio list must be in [0, 1]")
+        else:
+            raise ValueError(f"negative_gaussian_ratio must be float or list, got {type(self.negative_gaussian_ratio)}")
+
+        gaussian_magnitudes = kwargs.pop("gaussian_magnitudes", None)
+        if gaussian_magnitudes is not None:
+            if isinstance(gaussian_magnitudes, torch.Tensor):
+                if gaussian_magnitudes.dim() == 2:
+                    if gaussian_magnitudes.shape != (self.n_agents, self.n_gaussians):
+                        raise ValueError(
+                            f"gaussian_magnitudes must have shape ({self.n_agents}, {self.n_gaussians}), "
+                            f"got {gaussian_magnitudes.shape}"
+                        )
+                    self.gaussian_magnitudes_provided = gaussian_magnitudes.unsqueeze(-1).expand(-1, -1, batch_dim)
+                elif gaussian_magnitudes.dim() == 3:
+                    if gaussian_magnitudes.shape != (self.n_agents, self.n_gaussians, batch_dim):
+                        raise ValueError(
+                            f"gaussian_magnitudes must have shape ({self.n_agents}, {self.n_gaussians}, {batch_dim}), "
+                            f"got {gaussian_magnitudes.shape}"
+                        )
+                    self.gaussian_magnitudes_provided = gaussian_magnitudes
+                else:
+                    raise ValueError("gaussian_magnitudes must be 2D or 3D tensor")
+            else:
+                gaussian_magnitudes = torch.tensor(gaussian_magnitudes, device=device, dtype=torch.float32)
+                if gaussian_magnitudes.dim() == 2:
+                    if gaussian_magnitudes.shape != (self.n_agents, self.n_gaussians):
+                        raise ValueError(
+                            f"gaussian_magnitudes must have shape ({self.n_agents}, {self.n_gaussians}), "
+                            f"got {gaussian_magnitudes.shape}"
+                        )
+                    self.gaussian_magnitudes_provided = gaussian_magnitudes.unsqueeze(-1).expand(-1, -1, batch_dim)
+                else:
+                    raise ValueError("gaussian_magnitudes must be 2D array/list or tensor")
+        else:
+            self.gaussian_magnitudes_provided = None
+
+        # Visualization / topology
+        topology_view_str = kwargs.pop("topology_view", "average")
+        self.topology_view = topology_view_str
+        _ = _to_topology_view(topology_view_str)  # will raise if invalid
+
+        self.topology_agent_index = kwargs.pop("topology_agent_index", 0)
+        if not isinstance(self.topology_agent_index, int):
+            raise ValueError("topology_agent_index must be an integer")
+        if self.topology_agent_index < 0 or self.topology_agent_index >= self.n_agents:
+            raise ValueError(
+                f"topology_agent_index must be in range [0, {self.n_agents}), got {self.topology_agent_index}"
+            )
+
+        self.show_side_plots = kwargs.pop("show_side_plots", True)
+        self.side_plot_size = kwargs.pop("side_plot_size", 0.2)
+        self.side_plot_spacing = kwargs.pop("side_plot_spacing", 0.1)
+        self.side_plot_padding = kwargs.pop("side_plot_padding", 1.2)
+        self.border_width = kwargs.pop("border_width", 0.03)
+        self.alpha_plot: float = 0.5
+
+        # Aggregation
+        aggregation_method_str = kwargs.pop("aggregation_method", "mean")
+        _ = _to_aggregation_method(aggregation_method_str)  # validate
+        self.aggregation_method = aggregation_method_str
+        if self.aggregation_method == "weighted_mean":
+            aggregation_weights = kwargs.pop("aggregation_weights", None)
+            if aggregation_weights is None:
+                uniform_weights = torch.ones(self.n_agents, device=device, dtype=torch.float32) / self.n_agents
+                self.aggregation_weights = uniform_weights.unsqueeze(0).expand(batch_dim, -1)
+            else:
+                if not isinstance(aggregation_weights, torch.Tensor):
+                    aggregation_weights = torch.tensor(aggregation_weights, device=device, dtype=torch.float32)
+                if aggregation_weights.dim() == 1:
+                    if len(aggregation_weights) != self.n_agents:
+                        raise ValueError(f"aggregation_weights must have length {self.n_agents}, got {len(aggregation_weights)}")
+                    self.aggregation_weights = aggregation_weights.unsqueeze(0).expand(batch_dim, -1)
+                elif aggregation_weights.dim() == 2:
+                    if aggregation_weights.shape != (batch_dim, self.n_agents):
+                        raise ValueError(
+                            f"aggregation_weights must have shape ({batch_dim}, {self.n_agents}), got {aggregation_weights.shape}"
+                        )
+                    self.aggregation_weights = aggregation_weights
+                else:
+                    raise ValueError("aggregation_weights must be 1D or 2D tensor")
+                self.aggregation_weights = self.aggregation_weights / self.aggregation_weights.sum(dim=-1, keepdim=True)
+        else:
+            self.aggregation_weights = None
+
+        # Physics
+        self.ice_physics_enabled = kwargs.pop("ice_physics_enabled", True)
+        self.impulse_strength = kwargs.pop("impulse_strength", 0.4)
+        self.damping_coefficient = kwargs.pop("damping_coefficient", 0.98)
+        self.restoration_strength = kwargs.pop("restoration_strength", 0.01)
+        self.max_velocity = kwargs.pop("max_velocity", None)
+
+        # Ideal outcome and convergence
+        ideal_method_str = kwargs.pop("ideal_outcome_method", "maximin")
+        _ = _to_ideal_outcome_method(ideal_method_str)  # validate
+        self.ideal_outcome_method = ideal_method_str
+        self.distance_method = kwargs.pop("distance_method", "euclidean")
+        _ = _to_distance_method(self.distance_method)  # validate
+        self.minkowski_p = kwargs.pop("minkowski_p", 2.0)
+        self.show_ideal_outcome = kwargs.pop("show_ideal_outcome", True)
+        self.convergence_threshold = kwargs.pop("convergence_threshold", 0.01)
+        self.convergence_window = kwargs.pop("convergence_window", 10)
+        self.equilibrium_check_interval = kwargs.pop("equilibrium_check_interval", 5)
+
+        # Outcome visualization
+        self.show_outcome_point = kwargs.pop("show_outcome_point", True)
+        self.show_outcome_path = kwargs.pop("show_outcome_path", True)
+        self.outcome_path_max_length = kwargs.pop("outcome_path_max_length", None)
 
     def reset_world_at(self, env_index: int = None):
         # Clear outcome history for reset environment(s)
@@ -694,7 +759,7 @@ class Scenario(BaseScenario):
 
         return v
 
-    def nomrlize_pdf(self, env_index: int = None):
+    def normalize_pdfs(self, env_index: int = None):
         xpoints = torch.arange(
             -self.xdim, self.xdim, self.grid_spacing, device=self.world.device
         )
@@ -718,6 +783,9 @@ class Scenario(BaseScenario):
                         self.max_pdf[:, agent_idx] = torch.maximum(self.max_pdf[:, agent_idx], sample)
                         self.min_pdf[:, agent_idx] = torch.minimum(self.min_pdf[:, agent_idx], sample)
 
+    # Backward-compat alias for original misspelling
+    nomrlize_pdf = normalize_pdfs
+
     def _calculate_side_plot_extents(self):
         """
         Calculate the maximum extents needed to accommodate all side plots.
@@ -734,38 +802,8 @@ class Scenario(BaseScenario):
         side_plot_dim = self.side_plot_size * max(self.xdim, self.ydim)
         side_plot_half_dim = side_plot_dim / 2
         
-        # Calculate positions for side plots (matching extra_render logic)
-        positions = []
-        if self.n_agents >= 1:
-            # Top: center at main_plot_top_edge + border_width + half_side_plot_size
-            positions.append((0, self.ydim + self.border_width + side_plot_half_dim))
-        if self.n_agents >= 2:
-            # Right: center at main_plot_right_edge + border_width + half_side_plot_size
-            positions.append((self.xdim + self.border_width + side_plot_half_dim, 0))
-        if self.n_agents >= 3:
-            # Bottom: center at main_plot_bottom_edge - border_width - half_side_plot_size
-            positions.append((0, -self.ydim - self.border_width - side_plot_half_dim))
-        if self.n_agents >= 4:
-            # Left: center at main_plot_left_edge - border_width - half_side_plot_size
-            positions.append((-self.xdim - self.border_width - side_plot_half_dim, 0))
-        # For more agents, arrange in a grid pattern around corners
-        if self.n_agents > 4:
-            import math
-            # Arrange remaining agents in a grid pattern
-            remaining = self.n_agents - 4
-            cols = math.ceil(math.sqrt(remaining))
-            rows = math.ceil(remaining / cols)
-            # Grid extends from edges of main plot + border + side plots
-            spacing_x = (2 * self.xdim + 2 * self.border_width + 2 * side_plot_half_dim) / (cols + 1)
-            spacing_y = (2 * self.ydim + 2 * self.border_width + 2 * side_plot_half_dim) / (rows + 1)
-            start_x = -self.xdim - self.border_width - side_plot_half_dim
-            start_y = self.ydim + self.border_width + side_plot_half_dim
-            for i in range(4, self.n_agents):
-                col = (i - 4) % cols
-                row = (i - 4) // cols
-                x = start_x + (col + 1) * spacing_x
-                y = start_y - (row + 1) * spacing_y
-                positions.append((x, y))
+        # Calculate positions for side plots via shared helper
+        positions = self._side_plot_positions(side_plot_half_dim)
         
         # Calculate maximum extent needed
         # For each position, we need to account for the side plot half-dimension in all directions
@@ -791,6 +829,40 @@ class Scenario(BaseScenario):
         max_y_extent = max(max_y_extent, self.ydim)
         
         return max_x_extent, max_y_extent
+
+    def _side_plot_positions(self, side_plot_half_dim: float) -> List[Tuple[float, float]]:
+        """
+        Compute side plot positions around the main plot.
+        Returns a list of (x, y) centers for each agent's side plot.
+        """
+        positions: List[Tuple[float, float]] = []
+        if not self.show_side_plots:
+            return positions
+
+        if self.n_agents >= 1:
+            positions.append((0, self.ydim + self.border_width + side_plot_half_dim))
+        if self.n_agents >= 2:
+            positions.append((self.xdim + self.border_width + side_plot_half_dim, 0))
+        if self.n_agents >= 3:
+            positions.append((0, -self.ydim - self.border_width - side_plot_half_dim))
+        if self.n_agents >= 4:
+            positions.append((-self.xdim - self.border_width - side_plot_half_dim, 0))
+        if self.n_agents > 4:
+            import math
+            remaining = self.n_agents - 4
+            cols = math.ceil(math.sqrt(remaining))
+            rows = math.ceil(remaining / cols)
+            spacing_x = (2 * self.xdim + 2 * self.border_width + 2 * side_plot_half_dim) / (cols + 1)
+            spacing_y = (2 * self.ydim + 2 * self.border_width + 2 * side_plot_half_dim) / (rows + 1)
+            start_x = -self.xdim - self.border_width - side_plot_half_dim
+            start_y = self.ydim + self.border_width + side_plot_half_dim
+            for i in range(4, self.n_agents):
+                col = (i - 4) % cols
+                row = (i - 4) // cols
+                x = start_x + (col + 1) * spacing_x
+                y = start_y - (row + 1) * spacing_y
+                positions.append((x, y))
+        return positions
 
     def _apply_ice_physics(self):
         """
@@ -822,28 +894,8 @@ class Scenario(BaseScenario):
             # Get previous velocity (from last step, before ice physics was applied)
             prev_vel = self.prev_velocities[:, agent_idx, :]  # Shape: (batch_dim, 2)
             
-            # Apply ice physics to compute new velocity:
-            # 1. Actions add impulse to previous velocity (momentum/inertia)
-            #    The action_impulse from VMAS represents the desired velocity change
-            #    We add it to the previous velocity scaled by impulse_strength
-            new_vel = prev_vel + action_impulse * self.impulse_strength
-            
-            # 2. Apply damping (friction) to reduce velocity over time
-            new_vel = new_vel * self.damping_coefficient
-            
-            # 3. Apply restoration force (pulls velocity toward zero for stability)
-            #    This creates a "centering" effect that helps agents stabilize
-            restoration_force = -new_vel * self.restoration_strength
-            new_vel = new_vel + restoration_force
-            
-            # 4. Apply maximum velocity limit if specified
-            if self.max_velocity is not None:
-                vel_magnitude = torch.linalg.vector_norm(new_vel, dim=-1, keepdim=True)
-                # Clamp magnitude while preserving direction
-                vel_magnitude_clamped = torch.clamp(vel_magnitude, max=self.max_velocity)
-                # Avoid division by zero
-                vel_magnitude = torch.clamp(vel_magnitude, min=1e-8)
-                new_vel = new_vel * (vel_magnitude_clamped / vel_magnitude)
+            # Apply ice physics to compute new velocity using core step
+            new_vel = self._apply_ice_physics_step(prev_vel, action_impulse)
             
             # Adjust position to account for ice physics
             # VMAS updated position with: pos_new = pos_old + action_impulse
@@ -886,6 +938,21 @@ class Scenario(BaseScenario):
             # Store current velocity as previous for next step
             self.prev_velocities[:, agent_idx, :] = new_vel.clone()
 
+    def _apply_ice_physics_step(self, prev_vel: Tensor, action_impulse: Tensor) -> Tensor:
+        """
+        Stateless physics core computing new velocity given previous velocity and action impulse.
+        """
+        new_vel = prev_vel + action_impulse * self.impulse_strength
+        new_vel = new_vel * self.damping_coefficient
+        restoration_force = -new_vel * self.restoration_strength
+        new_vel = new_vel + restoration_force
+        if self.max_velocity is not None:
+            vel_magnitude = torch.linalg.vector_norm(new_vel, dim=-1, keepdim=True)
+            vel_magnitude_clamped = torch.clamp(vel_magnitude, max=self.max_velocity)
+            vel_magnitude = torch.clamp(vel_magnitude, min=1e-8)
+            new_vel = new_vel * (vel_magnitude_clamped / vel_magnitude)
+        return new_vel
+
     def _compute_outcome_pos(self, agent_positions: Tensor) -> Tensor:
         """
         Compute aggregate outcome position using the specified aggregation method.
@@ -897,79 +964,63 @@ class Scenario(BaseScenario):
             Outcome position tensor of shape (batch_dim, 2)
         """
         method = self.aggregation_method
-        
-        if method == "mean" or method == "centroid":
-            return agent_positions.mean(dim=0)
-        
-        elif method == "median":
-            return agent_positions.median(dim=0)[0]
-        
-        elif method == "geometric_median":
-            # Weiszfeld algorithm for geometric median (L1 median)
-            # Initialize with mean
-            outcome_pos = agent_positions.mean(dim=0)  # Shape: (batch_dim, 2)
-            max_iterations = 50
-            tolerance = 1e-6
-            epsilon = 1e-8  # Small epsilon to avoid division by zero
-            
-            for _ in range(max_iterations):
-                # Compute distances from current estimate to all agent positions
-                # outcome_pos: (batch_dim, 2), agent_positions: (n_agents, batch_dim, 2)
-                # We need to compute distances for each batch and agent
-                diff = agent_positions - outcome_pos.unsqueeze(0)  # (n_agents, batch_dim, 2)
-                distances = torch.linalg.vector_norm(diff, dim=-1)  # (n_agents, batch_dim)
-                
-                # Handle case where distance is zero (estimate equals agent position)
-                distances = torch.clamp(distances, min=epsilon)
-                
-                # Compute weights: 1 / distance
-                weights = 1.0 / distances  # (n_agents, batch_dim)
-                
-                # Compute new estimate: sum(agent_pos / dist) / sum(1 / dist)
-                # weights: (n_agents, batch_dim), agent_positions: (n_agents, batch_dim, 2)
-                weighted_sum = (agent_positions * weights.unsqueeze(-1)).sum(dim=0)  # (batch_dim, 2)
-                weight_sum = weights.sum(dim=0, keepdim=True)  # (1, batch_dim)
-                new_outcome_pos = weighted_sum / weight_sum  # (batch_dim, 2)
-                
-                # Check convergence
-                change = torch.linalg.vector_norm(new_outcome_pos - outcome_pos, dim=-1)  # (batch_dim,)
-                if (change < tolerance).all():
-                    break
-                
-                outcome_pos = new_outcome_pos
-            
-            return outcome_pos
-        
-        elif method == "weighted_mean":
-            # Weighted average using aggregation_weights
-            # self.aggregation_weights: (batch_dim, n_agents) or (1, n_agents) if expanded
-            # agent_positions: (n_agents, batch_dim, 2)
-            if self.aggregation_weights.dim() == 1:
-                # Expand if needed
-                weights = self.aggregation_weights.unsqueeze(0).expand(agent_positions.shape[1], -1)
-            else:
-                weights = self.aggregation_weights  # (batch_dim, n_agents)
-            
-            # Reshape for broadcasting: (batch_dim, n_agents, 1)
-            weights = weights.unsqueeze(-1)  # (batch_dim, n_agents, 1)
-            
-            # Transpose agent_positions to (batch_dim, n_agents, 2) for easier broadcasting
-            agent_positions_t = agent_positions.transpose(0, 1)  # (batch_dim, n_agents, 2)
-            
-            # Compute weighted sum: (batch_dim, n_agents, 2) * (batch_dim, n_agents, 1) -> (batch_dim, n_agents, 2)
-            weighted_sum = (agent_positions_t * weights).sum(dim=1)  # (batch_dim, 2)
-            # Weights already normalized, so we can just use the sum
-            return weighted_sum
-        
-        elif method == "min":
-            return agent_positions.min(dim=0)[0]
-        
-        elif method == "max":
-            return agent_positions.max(dim=0)[0]
-        
+        # Normalize to Enum for routing
+        method_enum = _to_aggregation_method(method) if isinstance(method, str) else method
+
+        if method_enum in (AggregationMethod.MEAN, AggregationMethod.CENTROID):
+            return self._outcome_mean(agent_positions)
+        if method_enum is AggregationMethod.MEDIAN:
+            return self._outcome_median(agent_positions)
+        if method_enum is AggregationMethod.GEOMETRIC_MEDIAN:
+            return self._outcome_geometric_median(agent_positions)
+        if method_enum is AggregationMethod.WEIGHTED_MEAN:
+            return self._outcome_weighted_mean(agent_positions)
+        if method_enum is AggregationMethod.MIN:
+            return self._outcome_min(agent_positions)
+        if method_enum is AggregationMethod.MAX:
+            return self._outcome_max(agent_positions)
+        return self._outcome_mean(agent_positions)
+
+    def _outcome_mean(self, agent_positions: Tensor) -> Tensor:
+        return agent_positions.mean(dim=0)
+
+    def _outcome_median(self, agent_positions: Tensor) -> Tensor:
+        return agent_positions.median(dim=0)[0]
+
+    def _outcome_geometric_median(self, agent_positions: Tensor) -> Tensor:
+        outcome_pos = agent_positions.mean(dim=0)
+        max_iterations = 50
+        tolerance = 1e-6
+        epsilon = 1e-8
+        for _ in range(max_iterations):
+            diff = agent_positions - outcome_pos.unsqueeze(0)
+            distances = torch.linalg.vector_norm(diff, dim=-1)
+            distances = torch.clamp(distances, min=epsilon)
+            weights = 1.0 / distances
+            weighted_sum = (agent_positions * weights.unsqueeze(-1)).sum(dim=0)
+            weight_sum = weights.sum(dim=0, keepdim=True)
+            new_outcome_pos = weighted_sum / weight_sum
+            change = torch.linalg.vector_norm(new_outcome_pos - outcome_pos, dim=-1)
+            if (change < tolerance).all():
+                break
+            outcome_pos = new_outcome_pos
+        return outcome_pos
+
+    def _outcome_weighted_mean(self, agent_positions: Tensor) -> Tensor:
+        if self.aggregation_weights.dim() == 1:
+            weights = self.aggregation_weights.unsqueeze(0).expand(agent_positions.shape[1], -1)
         else:
-            # Fallback to mean (should not reach here due to validation)
-            return agent_positions.mean(dim=0)
+            weights = self.aggregation_weights  # (batch_dim, n_agents)
+        weights = weights.unsqueeze(-1)  # (batch_dim, n_agents, 1)
+        agent_positions_t = agent_positions.transpose(0, 1)
+        weighted_sum = (agent_positions_t * weights).sum(dim=1)
+        return weighted_sum
+
+    def _outcome_min(self, agent_positions: Tensor) -> Tensor:
+        return agent_positions.min(dim=0)[0]
+
+    def _outcome_max(self, agent_positions: Tensor) -> Tensor:
+        return agent_positions.max(dim=0)[0]
 
     def _compute_outcome_gradient(self, outcome_pos: Tensor, agent_index: int) -> Tensor:
         """
@@ -1079,30 +1130,12 @@ class Scenario(BaseScenario):
                 
             # Get current positions for this environment
             current_positions = agent_positions[:, env_idx, :]  # Shape: (n_agents, 2)
-            
-            # Add to history
-            self.position_history[env_idx].append(current_positions.clone().cpu())
-            
-            # Keep only recent history (convergence_window steps)
-            if len(self.position_history[env_idx]) > self.convergence_window:
-                self.position_history[env_idx] = self.position_history[env_idx][-self.convergence_window:]
-            
+            self._update_position_history(env_idx, current_positions)
             # Check if we have enough history
             if len(self.position_history[env_idx]) < self.convergence_window:
                 position_stable[env_idx] = False
                 continue
-            
-            # Compute position changes over the window
-            oldest_positions = self.position_history[env_idx][0]
-            newest_positions = self.position_history[env_idx][-1]
-            
-            # Compute maximum position change across all agents
-            position_changes = torch.linalg.vector_norm(
-                newest_positions - oldest_positions, dim=-1
-            )  # Shape: (n_agents,)
-            max_position_change = position_changes.max().item()
-            
-            position_stable[env_idx] = max_position_change < self.convergence_threshold
+            position_stable[env_idx] = self._positions_stable(env_idx)
         
         # If positions are stable, check if agents are at best-response positions
         # (i.e., no agent can improve by moving)
@@ -1116,12 +1149,7 @@ class Scenario(BaseScenario):
             sensitivity = self._compute_position_sensitivity(agent_positions, agent_idx)  # Shape: (batch_dim, 2, 2)
             
             # The effective gradient for the agent is: sensitivity^T @ preference_gradient
-            # This tells us how much the agent's reward changes when they move
-            # Shape: (batch_dim, 2) = (batch_dim, 2, 2) @ (batch_dim, 2, 1) -> (batch_dim, 2)
-            effective_gradient = torch.bmm(
-                sensitivity,  # (batch_dim, 2, 2)
-                preference_gradient.unsqueeze(-1)  # (batch_dim, 2, 1)
-            ).squeeze(-1)  # (batch_dim, 2)
+            effective_gradient = self._effective_gradient(sensitivity, preference_gradient)
             
             # Compute magnitude of effective gradient
             gradient_magnitude = torch.linalg.vector_norm(effective_gradient, dim=-1)  # Shape: (batch_dim,)
@@ -1138,6 +1166,32 @@ class Scenario(BaseScenario):
         
         return equilibrium_reached
 
+    def _effective_gradient(self, sensitivity: Tensor, preference_gradient: Tensor) -> Tensor:
+        """
+        Helper to compute effective gradient given sensitivity and preference gradient.
+        """
+        return torch.bmm(sensitivity, preference_gradient.unsqueeze(-1)).squeeze(-1)
+
+    def _update_position_history(self, env_idx: int, current_positions: Tensor) -> None:
+        """
+        Maintain bounded history of positions for stability checks.
+        """
+        self.position_history[env_idx].append(current_positions.clone().cpu())
+        if len(self.position_history[env_idx]) > self.convergence_window:
+            self.position_history[env_idx] = self.position_history[env_idx][-self.convergence_window:]
+
+    def _positions_stable(self, env_idx: int) -> bool:
+        """
+        Determine if positions have stabilized within the convergence window.
+        """
+        if len(self.position_history[env_idx]) < self.convergence_window:
+            return False
+        oldest_positions = self.position_history[env_idx][0]
+        newest_positions = self.position_history[env_idx][-1]
+        position_changes = torch.linalg.vector_norm(newest_positions - oldest_positions, dim=-1)
+        max_position_change = position_changes.max().item()
+        return max_position_change < self.convergence_threshold
+
     def _compute_ideal_outcome(self, agent_positions: Tensor, env_index: int = None) -> Tensor:
         """
         Compute ideal outcome position based on agent Gaussian distributions.
@@ -1150,222 +1204,186 @@ class Scenario(BaseScenario):
             Ideal outcome position tensor of shape (batch_dim, 2)
         """
         method = self.ideal_outcome_method
-        
-        if method == "centroid":
+        method_enum = _to_ideal_outcome_method(method) if isinstance(method, str) else method
+        if method_enum is IdealOutcomeMethod.CENTROID:
+            return self._ideal_centroid(agent_positions)
+        if method_enum is IdealOutcomeMethod.MEDIAN:
+            return self._ideal_median(agent_positions)
+        if method_enum is IdealOutcomeMethod.GEOMETRIC_MEDIAN:
+            return self._ideal_geometric_median(agent_positions)
+        if method_enum is IdealOutcomeMethod.MAXIMIN:
+            return self._ideal_maximin(agent_positions)
+        if method_enum is IdealOutcomeMethod.MINIMAX_DISTANCE:
+            return self._ideal_minimax_distance(agent_positions, env_index=env_index)
+        if method_enum is IdealOutcomeMethod.MINIMAX_REGRET:
+            return self._ideal_minimax_regret(agent_positions)
+        if method_enum is IdealOutcomeMethod.SOCIAL_WELFARE:
+            return self._ideal_social_welfare(agent_positions)
+        if method_enum is IdealOutcomeMethod.NASH:
+            return self._ideal_nash(agent_positions)
+        return self._ideal_centroid(agent_positions)
+
+    def _ideal_centroid(self, agent_positions: Tensor) -> Tensor:
+        return agent_positions.mean(dim=0)
+
+    def _ideal_median(self, agent_positions: Tensor) -> Tensor:
+        return agent_positions.median(dim=0)[0]
+
+    def _ideal_geometric_median(self, agent_positions: Tensor) -> Tensor:
+        outcome_pos = agent_positions.mean(dim=0)
+        max_iterations = 50
+        tolerance = 1e-6
+        epsilon = 1e-8
+        for _ in range(max_iterations):
+            diff = agent_positions - outcome_pos.unsqueeze(0)
+            distances = torch.linalg.vector_norm(diff, dim=-1)
+            distances = torch.clamp(distances, min=epsilon)
+            weights = 1.0 / distances
+            weighted_sum = (agent_positions * weights.unsqueeze(-1)).sum(dim=0)
+            weight_sum = weights.sum(dim=0, keepdim=True)
+            new_outcome_pos = weighted_sum / weight_sum
+            change = torch.linalg.vector_norm(new_outcome_pos - outcome_pos, dim=-1)
+            if (change < tolerance).all():
+                break
+            outcome_pos = new_outcome_pos
+        return outcome_pos
+
+    def _ideal_maximin(self, agent_positions: Tensor) -> Tensor:
+        grid_resolution = 50
+        xpoints = torch.linspace(-self.xdim, self.xdim, grid_resolution, device=self.world.device)
+        ypoints = torch.linspace(-self.ydim, self.ydim, grid_resolution, device=self.world.device)
+        best_pos = agent_positions.mean(dim=0)
+        best_min_utility = torch.full((self.world.batch_dim,), float('-inf'), device=self.world.device)
+        for x in xpoints:
+            for y in ypoints:
+                test_pos = torch.stack([x, y], dim=-1).unsqueeze(0).expand(self.world.batch_dim, -1)
+                utilities = []
+                for agent_idx in range(self.n_agents):
+                    utility = self.sample(test_pos, agent_index=agent_idx, norm=self.norm)
+                    utilities.append(utility)
+                utilities = torch.stack(utilities, dim=0)
+                min_utility = utilities.min(dim=0)[0]
+                better_mask = min_utility > best_min_utility
+                if better_mask.any():
+                    best_pos[better_mask] = test_pos[better_mask]
+                    best_min_utility[better_mask] = min_utility[better_mask]
+        return best_pos
+
+    def _ideal_minimax_distance(self, agent_positions: Tensor, env_index: Optional[int] = None) -> Tensor:
+        all_centers = []
+        for agent_idx in range(self.n_agents):
+            for gaussian_idx in range(self.n_gaussians):
+                if env_index is not None:
+                    center = self.locs[agent_idx][gaussian_idx][env_index:env_index+1]
+                else:
+                    center = self.locs[agent_idx][gaussian_idx]
+                all_centers.append(center)
+        if not all_centers:
             return agent_positions.mean(dim=0)
-        
-        elif method == "median":
-            return agent_positions.median(dim=0)[0]
-        
-        elif method == "geometric_median":
-            # Use existing geometric median implementation
-            outcome_pos = agent_positions.mean(dim=0)  # Shape: (batch_dim, 2)
-            max_iterations = 50
-            tolerance = 1e-6
-            epsilon = 1e-8
-            
-            for _ in range(max_iterations):
-                diff = agent_positions - outcome_pos.unsqueeze(0)  # (n_agents, batch_dim, 2)
-                distances = torch.linalg.vector_norm(diff, dim=-1)  # (n_agents, batch_dim)
-                distances = torch.clamp(distances, min=epsilon)
-                weights = 1.0 / distances  # (n_agents, batch_dim)
-                weighted_sum = (agent_positions * weights.unsqueeze(-1)).sum(dim=0)  # (batch_dim, 2)
-                weight_sum = weights.sum(dim=0, keepdim=True)  # (1, batch_dim)
-                new_outcome_pos = weighted_sum / weight_sum  # (batch_dim, 2)
-                change = torch.linalg.vector_norm(new_outcome_pos - outcome_pos, dim=-1)  # (batch_dim,)
-                if (change < tolerance).all():
-                    break
-                outcome_pos = new_outcome_pos
-            return outcome_pos
-        
-        elif method == "maximin":
-            # Grid search to find point maximizing minimum utility across all agents
-            # Sample points on a grid and find the one with highest minimum utility
-            grid_resolution = 50
-            xpoints = torch.linspace(-self.xdim, self.xdim, grid_resolution, device=self.world.device)
-            ypoints = torch.linspace(-self.ydim, self.ydim, grid_resolution, device=self.world.device)
-            
-            best_pos = agent_positions.mean(dim=0)  # Initialize with centroid
-            best_min_utility = torch.full((self.world.batch_dim,), float('-inf'), device=self.world.device)
-            
+        centers = torch.stack(all_centers, dim=0)
+        ideal_pos = centers.mean(dim=0)
+        max_iterations = 50
+        tolerance = 1e-6
+        epsilon = 1e-8
+        for _ in range(max_iterations):
+            diff = centers - ideal_pos.unsqueeze(0)
+            distances = torch.linalg.vector_norm(diff, dim=-1)
+            distances = torch.clamp(distances, min=epsilon)
+            weights = 1.0 / distances
+            weighted_sum = (centers * weights.unsqueeze(-1)).sum(dim=0)
+            weight_sum = weights.sum(dim=0, keepdim=True)
+            new_ideal_pos = weighted_sum / weight_sum
+            change = torch.linalg.vector_norm(new_ideal_pos - ideal_pos, dim=-1)
+            if (change < tolerance).all():
+                break
+            ideal_pos = new_ideal_pos
+        return ideal_pos
+
+    def _ideal_minimax_regret(self, agent_positions: Tensor) -> Tensor:
+        grid_resolution = 30
+        xpoints = torch.linspace(-self.xdim, self.xdim, grid_resolution, device=self.world.device)
+        ypoints = torch.linspace(-self.ydim, self.ydim, grid_resolution, device=self.world.device)
+        agent_ideals = []
+        for agent_idx in range(self.n_agents):
+            best_pos = agent_positions[agent_idx]
+            best_utility = torch.full((self.world.batch_dim,), float('-inf'), device=self.world.device)
             for x in xpoints:
                 for y in ypoints:
-                    test_pos = torch.stack([x, y], dim=-1).unsqueeze(0).expand(self.world.batch_dim, -1)  # (batch_dim, 2)
-                    # Compute utility for each agent at this position
-                    utilities = []
-                    for agent_idx in range(self.n_agents):
-                        utility = self.sample(test_pos, agent_index=agent_idx, norm=self.norm)  # (batch_dim,)
-                        utilities.append(utility)
-                    utilities = torch.stack(utilities, dim=0)  # (n_agents, batch_dim)
-                    min_utility = utilities.min(dim=0)[0]  # (batch_dim,)
-                    # Update best position where min_utility is better
-                    better_mask = min_utility > best_min_utility
+                    test_pos = torch.stack([x, y], dim=-1).unsqueeze(0).expand(self.world.batch_dim, -1)
+                    utility = self.sample(test_pos, agent_index=agent_idx, norm=self.norm)
+                    better_mask = utility > best_utility
                     if better_mask.any():
                         best_pos[better_mask] = test_pos[better_mask]
-                        best_min_utility[better_mask] = min_utility[better_mask]
-            
-            return best_pos
-        
-        elif method == "minimax_distance":
-            # Point minimizing maximum distance to any agent's preferred region (Gaussian centers)
-            # Find point that minimizes the maximum distance to any Gaussian center
-            # Collect all Gaussian centers
-            all_centers = []
+                        best_utility[better_mask] = utility[better_mask]
+            agent_ideals.append(best_pos)
+        agent_ideals = torch.stack(agent_ideals, dim=0)
+        ideal_pos = agent_ideals.mean(dim=0)
+        max_iterations = 50
+        tolerance = 1e-6
+        epsilon = 1e-8
+        for _ in range(max_iterations):
+            diff = agent_ideals - ideal_pos.unsqueeze(0)
+            distances = torch.linalg.vector_norm(diff, dim=-1)
+            distances = torch.clamp(distances, min=epsilon)
+            weights = 1.0 / distances
+            weighted_sum = (agent_ideals * weights.unsqueeze(-1)).sum(dim=0)
+            weight_sum = weights.sum(dim=0, keepdim=True)
+            new_ideal_pos = weighted_sum / weight_sum
+            change = torch.linalg.vector_norm(new_ideal_pos - ideal_pos, dim=-1)
+            if (change < tolerance).all():
+                break
+            ideal_pos = new_ideal_pos
+        return ideal_pos
+
+    def _ideal_social_welfare(self, agent_positions: Tensor) -> Tensor:
+        grid_resolution = 50
+        xpoints = torch.linspace(-self.xdim, self.xdim, grid_resolution, device=self.world.device)
+        ypoints = torch.linspace(-self.ydim, self.ydim, grid_resolution, device=self.world.device)
+        best_pos = agent_positions.mean(dim=0)
+        best_total_utility = torch.full((self.world.batch_dim,), float('-inf'), device=self.world.device)
+        for x in xpoints:
+            for y in ypoints:
+                test_pos = torch.stack([x, y], dim=-1).unsqueeze(0).expand(self.world.batch_dim, -1)
+                utilities = []
+                for agent_idx in range(self.n_agents):
+                    utility = self.sample(test_pos, agent_index=agent_idx, norm=self.norm)
+                    utilities.append(utility)
+                utilities = torch.stack(utilities, dim=0)
+                total_utility = utilities.sum(dim=0)
+                better_mask = total_utility > best_total_utility
+                if better_mask.any():
+                    best_pos[better_mask] = test_pos[better_mask]
+                    best_total_utility[better_mask] = total_utility[better_mask]
+        return best_pos
+
+    def _ideal_nash(self, agent_positions: Tensor) -> Tensor:
+        ideal_pos = agent_positions.mean(dim=0)
+        max_iterations = 20
+        tolerance = 1e-4
+        grid_resolution = 30
+        xpoints = torch.linspace(-self.xdim, self.xdim, grid_resolution, device=self.world.device)
+        ypoints = torch.linspace(-self.ydim, self.ydim, grid_resolution, device=self.world.device)
+        for _ in range(max_iterations):
+            best_responses = []
             for agent_idx in range(self.n_agents):
-                for gaussian_idx in range(self.n_gaussians):
-                    if env_index is not None:
-                        center = self.locs[agent_idx][gaussian_idx][env_index:env_index+1]  # (1, 2)
-                    else:
-                        center = self.locs[agent_idx][gaussian_idx]  # (batch_dim, 2)
-                    all_centers.append(center)
-            
-            if not all_centers:
-                return agent_positions.mean(dim=0)
-            
-            # Stack all centers: (n_centers, batch_dim, 2)
-            centers = torch.stack(all_centers, dim=0)  # (n_centers, batch_dim, 2)
-            
-            # Use geometric median of centers as starting point
-            ideal_pos = centers.mean(dim=0)  # (batch_dim, 2)
-            max_iterations = 50
-            tolerance = 1e-6
-            epsilon = 1e-8
-            
-            for _ in range(max_iterations):
-                diff = centers - ideal_pos.unsqueeze(0)  # (n_centers, batch_dim, 2)
-                distances = torch.linalg.vector_norm(diff, dim=-1)  # (n_centers, batch_dim)
-                max_distances = distances.max(dim=0)[0]  # (batch_dim,) - maximum distance to any center
-                
-                # Find point that minimizes maximum distance using gradient descent-like approach
-                # Weight by inverse of distance (closer centers get more weight)
-                distances = torch.clamp(distances, min=epsilon)
-                weights = 1.0 / distances  # (n_centers, batch_dim)
-                weighted_sum = (centers * weights.unsqueeze(-1)).sum(dim=0)  # (batch_dim, 2)
-                weight_sum = weights.sum(dim=0, keepdim=True)  # (1, batch_dim)
-                new_ideal_pos = weighted_sum / weight_sum  # (batch_dim, 2)
-                
-                change = torch.linalg.vector_norm(new_ideal_pos - ideal_pos, dim=-1)  # (batch_dim,)
-                if (change < tolerance).all():
-                    break
-                ideal_pos = new_ideal_pos
-            
-            return ideal_pos
-        
-        elif method == "minimax_regret":
-            # Point minimizing maximum regret (difference from each agent's ideal)
-            # First find each agent's ideal point (peak of their utility function)
-            grid_resolution = 30
-            xpoints = torch.linspace(-self.xdim, self.xdim, grid_resolution, device=self.world.device)
-            ypoints = torch.linspace(-self.ydim, self.ydim, grid_resolution, device=self.world.device)
-            
-            agent_ideals = []
-            for agent_idx in range(self.n_agents):
-                best_pos = agent_positions[agent_idx]  # Initialize with agent position
+                best_response = ideal_pos.clone()
                 best_utility = torch.full((self.world.batch_dim,), float('-inf'), device=self.world.device)
-                
                 for x in xpoints:
                     for y in ypoints:
                         test_pos = torch.stack([x, y], dim=-1).unsqueeze(0).expand(self.world.batch_dim, -1)
                         utility = self.sample(test_pos, agent_index=agent_idx, norm=self.norm)
                         better_mask = utility > best_utility
                         if better_mask.any():
-                            best_pos[better_mask] = test_pos[better_mask]
+                            best_response[better_mask] = test_pos[better_mask]
                             best_utility[better_mask] = utility[better_mask]
-                agent_ideals.append(best_pos)
-            
-            agent_ideals = torch.stack(agent_ideals, dim=0)  # (n_agents, batch_dim, 2)
-            
-            # Find point that minimizes maximum distance to any agent's ideal
-            ideal_pos = agent_ideals.mean(dim=0)  # Initialize with mean of ideals
-            max_iterations = 50
-            tolerance = 1e-6
-            epsilon = 1e-8
-            
-            for _ in range(max_iterations):
-                diff = agent_ideals - ideal_pos.unsqueeze(0)  # (n_agents, batch_dim, 2)
-                distances = torch.linalg.vector_norm(diff, dim=-1)  # (n_agents, batch_dim)
-                max_distances = distances.max(dim=0)[0]  # (batch_dim,)
-                
-                distances = torch.clamp(distances, min=epsilon)
-                weights = 1.0 / distances
-                weighted_sum = (agent_ideals * weights.unsqueeze(-1)).sum(dim=0)
-                weight_sum = weights.sum(dim=0, keepdim=True)
-                new_ideal_pos = weighted_sum / weight_sum
-                
-                change = torch.linalg.vector_norm(new_ideal_pos - ideal_pos, dim=-1)
-                if (change < tolerance).all():
-                    break
-                ideal_pos = new_ideal_pos
-            
-            return ideal_pos
-        
-        elif method == "social_welfare":
-            # Point maximizing sum of utilities across all agents
-            grid_resolution = 50
-            xpoints = torch.linspace(-self.xdim, self.xdim, grid_resolution, device=self.world.device)
-            ypoints = torch.linspace(-self.ydim, self.ydim, grid_resolution, device=self.world.device)
-            
-            best_pos = agent_positions.mean(dim=0)
-            best_total_utility = torch.full((self.world.batch_dim,), float('-inf'), device=self.world.device)
-            
-            for x in xpoints:
-                for y in ypoints:
-                    test_pos = torch.stack([x, y], dim=-1).unsqueeze(0).expand(self.world.batch_dim, -1)
-                    utilities = []
-                    for agent_idx in range(self.n_agents):
-                        utility = self.sample(test_pos, agent_index=agent_idx, norm=self.norm)
-                        utilities.append(utility)
-                    utilities = torch.stack(utilities, dim=0)  # (n_agents, batch_dim)
-                    total_utility = utilities.sum(dim=0)  # (batch_dim,)
-                    better_mask = total_utility > best_total_utility
-                    if better_mask.any():
-                        best_pos[better_mask] = test_pos[better_mask]
-                        best_total_utility[better_mask] = total_utility[better_mask]
-            
-            return best_pos
-        
-        elif method == "nash":
-            # Nash equilibrium: iterative best response
-            # Start with centroid and iteratively improve
-            ideal_pos = agent_positions.mean(dim=0)  # (batch_dim, 2)
-            max_iterations = 20
-            tolerance = 1e-4
-            
-            for iteration in range(max_iterations):
-                # For each agent, find their best response to current ideal_pos
-                best_responses = []
-                grid_resolution = 30
-                xpoints = torch.linspace(-self.xdim, self.xdim, grid_resolution, device=self.world.device)
-                ypoints = torch.linspace(-self.ydim, self.ydim, grid_resolution, device=self.world.device)
-                
-                for agent_idx in range(self.n_agents):
-                    best_response = ideal_pos.clone()
-                    best_utility = torch.full((self.world.batch_dim,), float('-inf'), device=self.world.device)
-                    
-                    for x in xpoints:
-                        for y in ypoints:
-                            test_pos = torch.stack([x, y], dim=-1).unsqueeze(0).expand(self.world.batch_dim, -1)
-                            utility = self.sample(test_pos, agent_index=agent_idx, norm=self.norm)
-                            better_mask = utility > best_utility
-                            if better_mask.any():
-                                best_response[better_mask] = test_pos[better_mask]
-                                best_utility[better_mask] = utility[better_mask]
-                    best_responses.append(best_response)
-                
-                # Update ideal_pos as mean of best responses
-                best_responses = torch.stack(best_responses, dim=0)  # (n_agents, batch_dim, 2)
-                new_ideal_pos = best_responses.mean(dim=0)  # (batch_dim, 2)
-                
-                change = torch.linalg.vector_norm(new_ideal_pos - ideal_pos, dim=-1)
-                if (change < tolerance).all():
-                    break
-                ideal_pos = new_ideal_pos
-            
-            return ideal_pos
-        
-        else:
-            # Fallback to centroid
-            return agent_positions.mean(dim=0)
+                best_responses.append(best_response)
+            best_responses = torch.stack(best_responses, dim=0)
+            new_ideal_pos = best_responses.mean(dim=0)
+            change = torch.linalg.vector_norm(new_ideal_pos - ideal_pos, dim=-1)
+            if (change < tolerance).all():
+                break
+            ideal_pos = new_ideal_pos
+        return ideal_pos
 
     def _compute_distance(self, pos1: Tensor, pos2: Tensor, env_index: int = None) -> Tensor:
         """
@@ -1380,61 +1398,53 @@ class Scenario(BaseScenario):
             Distance tensor of shape (batch_dim,)
         """
         method = self.distance_method
-        
-        if method == "euclidean":
-            # L2 norm
-            diff = pos1 - pos2  # (batch_dim, 2)
-            return torch.linalg.vector_norm(diff, dim=-1)  # (batch_dim,)
-        
-        elif method == "manhattan":
-            # L1 norm (sum of absolute differences)
-            diff = pos1 - pos2  # (batch_dim, 2)
-            return torch.abs(diff).sum(dim=-1)  # (batch_dim,)
-        
-        elif method == "chebyshev":
-            # L∞ norm (max of absolute differences)
-            diff = pos1 - pos2  # (batch_dim, 2)
-            return torch.abs(diff).max(dim=-1)[0]  # (batch_dim,)
-        
-        elif method == "minkowski":
-            # Lp norm with configurable p parameter
-            diff = pos1 - pos2  # (batch_dim, 2)
-            p = self.minkowski_p
-            return (torch.abs(diff) ** p).sum(dim=-1) ** (1.0 / p)  # (batch_dim,)
-        
-        elif method == "weighted_euclidean":
-            # Weighted Euclidean distance by agent utility preferences
-            # Compute weights based on utility at each position
-            diff = pos1 - pos2  # (batch_dim, 2)
-            
-            # Compute average utility at both positions across all agents
-            utility1 = torch.zeros((self.world.batch_dim,), device=self.world.device, dtype=torch.float32)
-            utility2 = torch.zeros((self.world.batch_dim,), device=self.world.device, dtype=torch.float32)
-            
-            for agent_idx in range(self.n_agents):
-                util1 = self.sample(pos1, agent_index=agent_idx, norm=self.norm)  # (batch_dim,)
-                util2 = self.sample(pos2, agent_index=agent_idx, norm=self.norm)  # (batch_dim,)
-                utility1 += util1
-                utility2 += util2
-            
-            utility1 = utility1 / self.n_agents  # Average utility
-            utility2 = utility2 / self.n_agents
-            
-            # Weight by inverse of average utility (higher utility = lower weight, so distance matters less)
-            # Add small epsilon to avoid division by zero
-            epsilon = 1e-8
-            weight1 = 1.0 / (utility1 + epsilon)  # (batch_dim,)
-            weight2 = 1.0 / (utility2 + epsilon)  # (batch_dim,)
-            avg_weight = (weight1 + weight2) / 2.0  # (batch_dim,)
-            
-            # Weighted Euclidean distance
-            weighted_diff = diff * avg_weight.unsqueeze(-1)  # (batch_dim, 2)
-            return torch.linalg.vector_norm(weighted_diff, dim=-1)  # (batch_dim,)
-        
-        else:
-            # Fallback to Euclidean
-            diff = pos1 - pos2
-            return torch.linalg.vector_norm(diff, dim=-1)
+        method_enum = _to_distance_method(method) if isinstance(method, str) else method
+        if method_enum is DistanceMethod.EUCLIDEAN:
+            return self._distance_euclidean(pos1, pos2)
+        if method_enum is DistanceMethod.MANHATTAN:
+            return self._distance_manhattan(pos1, pos2)
+        if method_enum is DistanceMethod.CHEBYSHEV:
+            return self._distance_chebyshev(pos1, pos2)
+        if method_enum is DistanceMethod.MINKOWSKI:
+            return self._distance_minkowski(pos1, pos2)
+        if method_enum is DistanceMethod.WEIGHTED_EUCLIDEAN:
+            return self._distance_weighted_euclidean(pos1, pos2)
+        return self._distance_euclidean(pos1, pos2)
+
+    def _distance_euclidean(self, pos1: Tensor, pos2: Tensor) -> Tensor:
+        diff = pos1 - pos2
+        return torch.linalg.vector_norm(diff, dim=-1)
+
+    def _distance_manhattan(self, pos1: Tensor, pos2: Tensor) -> Tensor:
+        diff = pos1 - pos2
+        return torch.abs(diff).sum(dim=-1)
+
+    def _distance_chebyshev(self, pos1: Tensor, pos2: Tensor) -> Tensor:
+        diff = pos1 - pos2
+        return torch.abs(diff).max(dim=-1)[0]
+
+    def _distance_minkowski(self, pos1: Tensor, pos2: Tensor) -> Tensor:
+        diff = pos1 - pos2
+        p = self.minkowski_p
+        return (torch.abs(diff) ** p).sum(dim=-1) ** (1.0 / p)
+
+    def _distance_weighted_euclidean(self, pos1: Tensor, pos2: Tensor) -> Tensor:
+        diff = pos1 - pos2
+        utility1 = torch.zeros((self.world.batch_dim,), device=self.world.device, dtype=torch.float32)
+        utility2 = torch.zeros((self.world.batch_dim,), device=self.world.device, dtype=torch.float32)
+        for agent_idx in range(self.n_agents):
+            util1 = self.sample(pos1, agent_index=agent_idx, norm=self.norm)
+            util2 = self.sample(pos2, agent_index=agent_idx, norm=self.norm)
+            utility1 += util1
+            utility2 += util2
+        utility1 = utility1 / self.n_agents
+        utility2 = utility2 / self.n_agents
+        epsilon = 1e-8
+        weight1 = 1.0 / (utility1 + epsilon)
+        weight2 = 1.0 / (utility2 + epsilon)
+        avg_weight = (weight1 + weight2) / 2.0
+        weighted_diff = diff * avg_weight.unsqueeze(-1)
+        return torch.linalg.vector_norm(weighted_diff, dim=-1)
 
     def reward(self, agent: Agent) -> Tensor:
         is_first = self.world.agents.index(agent) == 0
@@ -1852,40 +1862,8 @@ class Scenario(BaseScenario):
             side_plot_range = (side_plot_dim, side_plot_dim)
             side_plot_half_dim = side_plot_dim / 2
             
-            # Calculate positions for side plots
-            # Arrange them around the main plot: top, right, bottom, left, etc.
-            # Position centers accounting for border thickness so side plots don't overlap
-            positions = []
-            if self.n_agents >= 1:
-                # Top: center at main_plot_top_edge + border_width + half_side_plot_size
-                positions.append((0, self.ydim + self.border_width + side_plot_half_dim))
-            if self.n_agents >= 2:
-                # Right: center at main_plot_right_edge + border_width + half_side_plot_size
-                positions.append((self.xdim + self.border_width + side_plot_half_dim, 0))
-            if self.n_agents >= 3:
-                # Bottom: center at main_plot_bottom_edge - border_width - half_side_plot_size
-                positions.append((0, -self.ydim - self.border_width - side_plot_half_dim))
-            if self.n_agents >= 4:
-                # Left: center at main_plot_left_edge - border_width - half_side_plot_size
-                positions.append((-self.xdim - self.border_width - side_plot_half_dim, 0))
-            # For more agents, arrange in a grid pattern around corners
-            if self.n_agents > 4:
-                import math
-                # Arrange remaining agents in a grid pattern
-                remaining = self.n_agents - 4
-                cols = math.ceil(math.sqrt(remaining))
-                rows = math.ceil(remaining / cols)
-                # Grid extends from edges of main plot + border + side plots
-                spacing_x = (2 * self.xdim + 2 * self.border_width + 2 * side_plot_half_dim) / (cols + 1)
-                spacing_y = (2 * self.ydim + 2 * self.border_width + 2 * side_plot_half_dim) / (rows + 1)
-                start_x = -self.xdim - self.border_width - side_plot_half_dim
-                start_y = self.ydim + self.border_width + side_plot_half_dim
-                for i in range(4, self.n_agents):
-                    col = (i - 4) % cols
-                    row = (i - 4) // cols
-                    x = start_x + (col + 1) * spacing_x
-                    y = start_y - (row + 1) * spacing_y
-                    positions.append((x, y))
+            # Calculate positions for side plots using shared helper
+            positions = self._side_plot_positions(side_plot_half_dim)
             
             for agent_idx in range(self.n_agents):
                 if agent_idx >= len(positions):
