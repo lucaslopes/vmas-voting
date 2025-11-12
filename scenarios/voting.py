@@ -15,6 +15,7 @@ decentralized agents can discover optimal collective decisions through local int
 """
 
 from typing import Callable, Dict
+import random
 
 import torch
 from torch import Tensor
@@ -45,6 +46,62 @@ class Scenario(BaseScenario):
         self.spawn_same_pos = kwargs.pop("spawn_same_pos", False)
         self.norm = kwargs.pop("norm", True)
         
+        # Negative Gaussian parameters
+        self.negative_gaussian_ratio = kwargs.pop("negative_gaussian_ratio", 0.3)
+        # Validate negative_gaussian_ratio
+        if isinstance(self.negative_gaussian_ratio, (int, float)):
+            if not (0.0 <= self.negative_gaussian_ratio <= 1.0):
+                raise ValueError(f"negative_gaussian_ratio must be in [0, 1], got {self.negative_gaussian_ratio}")
+        elif isinstance(self.negative_gaussian_ratio, list):
+            if len(self.negative_gaussian_ratio) != self.n_agents:
+                raise ValueError(
+                    f"negative_gaussian_ratio list must have length {self.n_agents}, "
+                    f"got {len(self.negative_gaussian_ratio)}"
+                )
+            if not all(0.0 <= r <= 1.0 for r in self.negative_gaussian_ratio):
+                raise ValueError("All values in negative_gaussian_ratio list must be in [0, 1]")
+        else:
+            raise ValueError(
+                f"negative_gaussian_ratio must be float or list, got {type(self.negative_gaussian_ratio)}"
+            )
+        
+        # Gaussian magnitudes parameter
+        gaussian_magnitudes = kwargs.pop("gaussian_magnitudes", None)
+        if gaussian_magnitudes is not None:
+            # Validate shape
+            if isinstance(gaussian_magnitudes, torch.Tensor):
+                if gaussian_magnitudes.dim() == 2:
+                    if gaussian_magnitudes.shape != (self.n_agents, self.n_gaussians):
+                        raise ValueError(
+                            f"gaussian_magnitudes must have shape ({self.n_agents}, {self.n_gaussians}), "
+                            f"got {gaussian_magnitudes.shape}"
+                        )
+                    # Expand to batch dimension
+                    self.gaussian_magnitudes_provided = gaussian_magnitudes.unsqueeze(-1).expand(-1, -1, batch_dim)
+                elif gaussian_magnitudes.dim() == 3:
+                    if gaussian_magnitudes.shape != (self.n_agents, self.n_gaussians, batch_dim):
+                        raise ValueError(
+                            f"gaussian_magnitudes must have shape ({self.n_agents}, {self.n_gaussians}, {batch_dim}), "
+                            f"got {gaussian_magnitudes.shape}"
+                        )
+                    self.gaussian_magnitudes_provided = gaussian_magnitudes
+                else:
+                    raise ValueError("gaussian_magnitudes must be 2D or 3D tensor")
+            else:
+                # Convert list/array to tensor
+                gaussian_magnitudes = torch.tensor(gaussian_magnitudes, device=device, dtype=torch.float32)
+                if gaussian_magnitudes.dim() == 2:
+                    if gaussian_magnitudes.shape != (self.n_agents, self.n_gaussians):
+                        raise ValueError(
+                            f"gaussian_magnitudes must have shape ({self.n_agents}, {self.n_gaussians}), "
+                            f"got {gaussian_magnitudes.shape}"
+                        )
+                    self.gaussian_magnitudes_provided = gaussian_magnitudes.unsqueeze(-1).expand(-1, -1, batch_dim)
+                else:
+                    raise ValueError("gaussian_magnitudes must be 2D array/list or tensor")
+        else:
+            self.gaussian_magnitudes_provided = None
+        
         # Topology visualization parameters
         self.topology_view = kwargs.pop("topology_view", "average")
         supported_views = ["average", "single", "overlay"]
@@ -70,7 +127,7 @@ class Scenario(BaseScenario):
         self.side_plot_padding = kwargs.pop("side_plot_padding", 1.2)  # Padding factor for viewport (1.2 = 20% extra, 2.0 = 100% extra)
         
         # Spacing between main plot and side plots (creates blank space)
-        self.border_width = kwargs.pop("border_width", 0.15)  # Spacing/gap between main plot and side plots
+        self.border_width = kwargs.pop("border_width", 0.03)  # Spacing/gap between main plot and side plots (reduced for tighter layout)
         
         # Aggregation method for computing outcome position
         self.aggregation_method = kwargs.pop("aggregation_method", "mean")
@@ -167,6 +224,7 @@ class Scenario(BaseScenario):
         self.n_x_cells = int((2 * self.xdim) / self.grid_spacing)
         self.n_y_cells = int((2 * self.ydim) / self.grid_spacing)
         self.max_pdf = torch.zeros((batch_dim, self.n_agents), device=device, dtype=torch.float32)
+        self.min_pdf = torch.full((batch_dim, self.n_agents), float('inf'), device=device, dtype=torch.float32)
         self.alpha_plot: float = 0.5
 
         self.agent_xspawn_range = 0 if self.spawn_same_pos else self.xdim
@@ -238,9 +296,9 @@ class Scenario(BaseScenario):
             # We want just enough zoom to see all side plots, not maximum zoom
             anchors_max_x, anchors_max_y = self._calculate_side_plot_extents()
             anchors_extent = max(anchors_max_x, anchors_max_y)
-            # Add only a small margin (5-10%) to ensure side plots are fully visible
+            # Add only a minimal margin (2-3%) to ensure side plots are fully visible
             # Don't use side_plot_padding here as that's for world bounds, not viewport
-            anchors_extent *= 1.1  # 10% margin should be enough
+            anchors_extent *= 1.1  # 3% margin for minimal padding
             
             # Store extent for later use
             self.viewport_extent = anchors_extent
@@ -291,6 +349,53 @@ class Scenario(BaseScenario):
             ]
             for _ in range(self.n_agents)
         ]
+        
+        # Initialize Gaussian signs and magnitudes
+        # Signs: +1 for positive (peaks), -1 for negative (valleys)
+        self.gaussian_signs = []
+        self.gaussian_magnitudes = []
+        
+        for agent_idx in range(self.n_agents):
+            # Determine ratio for this agent
+            if isinstance(self.negative_gaussian_ratio, (int, float)):
+                ratio = self.negative_gaussian_ratio
+            else:
+                ratio = self.negative_gaussian_ratio[agent_idx]
+            
+            # Randomly assign signs based on ratio
+            n_negative = int(round(ratio * self.n_gaussians))
+            n_positive = self.n_gaussians - n_negative
+            
+            # Create list of signs: -1 for negative, +1 for positive
+            signs_list = [-1] * n_negative + [1] * n_positive
+            # Shuffle to randomize which Gaussians are negative
+            random.shuffle(signs_list)
+            
+            # Convert to tensors (one per Gaussian, matching batch dimension)
+            agent_signs = []
+            agent_magnitudes = []
+            
+            for gaussian_idx in range(self.n_gaussians):
+                sign = signs_list[gaussian_idx]
+                # Store sign as tensor matching batch dimension
+                sign_tensor = torch.full(
+                    (batch_dim,), sign, device=device, dtype=torch.float32
+                )
+                agent_signs.append(sign_tensor)
+                
+                # Initialize magnitude
+                if self.gaussian_magnitudes_provided is not None:
+                    # Use provided magnitudes
+                    magnitude = self.gaussian_magnitudes_provided[agent_idx, gaussian_idx, :]  # (batch_dim,)
+                else:
+                    # Generate random magnitude in range [0.5, 1.5]
+                    magnitude = torch.zeros(
+                        (batch_dim,), device=device, dtype=torch.float32
+                    ).uniform_(0.5, 1.5)
+                agent_magnitudes.append(magnitude)
+            
+            self.gaussian_signs.append(agent_signs)
+            self.gaussian_magnitudes.append(agent_magnitudes)
         
         # Set agent colors to match their topology colormaps
         self._set_agent_colors(world, device)
@@ -385,10 +490,52 @@ class Scenario(BaseScenario):
             for agent_idx in range(self.n_agents)
         ]
 
+        # Re-initialize Gaussian signs and magnitudes on reset
+        for agent_idx in range(self.n_agents):
+            # Determine ratio for this agent
+            if isinstance(self.negative_gaussian_ratio, (int, float)):
+                ratio = self.negative_gaussian_ratio
+            else:
+                ratio = self.negative_gaussian_ratio[agent_idx]
+            
+            # Randomly assign signs based on ratio
+            n_negative = int(round(ratio * self.n_gaussians))
+            n_positive = self.n_gaussians - n_negative
+            
+            # Create list of signs: -1 for negative, +1 for positive
+            signs_list = [-1] * n_negative + [1] * n_positive
+            # Shuffle to randomize which Gaussians are negative
+            random.shuffle(signs_list)
+            
+            # Update signs and magnitudes for this agent
+            for gaussian_idx in range(self.n_gaussians):
+                sign = signs_list[gaussian_idx]
+                
+                if env_index is None:
+                    # Update all environments
+                    self.gaussian_signs[agent_idx][gaussian_idx][:] = sign
+                    # Re-initialize magnitudes if not provided
+                    if self.gaussian_magnitudes_provided is None:
+                        new_magnitude = torch.zeros(
+                            (self.world.batch_dim,), device=self.world.device, dtype=torch.float32
+                        ).uniform_(0.5, 1.5)
+                        self.gaussian_magnitudes[agent_idx][gaussian_idx][:] = new_magnitude
+                else:
+                    # Update single environment
+                    self.gaussian_signs[agent_idx][gaussian_idx][env_index] = sign
+                    # Re-initialize magnitudes if not provided
+                    if self.gaussian_magnitudes_provided is None:
+                        new_magnitude = torch.zeros(
+                            (1,), device=self.world.device, dtype=torch.float32
+                        ).uniform_(0.5, 1.5)
+                        self.gaussian_magnitudes[agent_idx][gaussian_idx][env_index] = new_magnitude[0]
+
         if env_index is None:
             self.max_pdf[:] = 0
+            self.min_pdf[:] = float('inf')
         else:
             self.max_pdf[env_index] = 0
+            self.min_pdf[env_index] = float('inf')
         self.nomrlize_pdf(env_index=env_index)
 
         # Only reset velocities for the first n_agents (voting agents)
@@ -460,12 +607,34 @@ class Scenario(BaseScenario):
         pos[:, X].clamp_(-self.world.x_semidim, self.world.x_semidim)
         pos[:, Y].clamp_(-self.world.y_semidim, self.world.y_semidim)
 
-        v = torch.stack(
-            [gaussian.log_prob(pos).exp() for gaussian in self.gaussians[agent_index]],
-            dim=-1,
-        ).sum(-1)
+        # Compute contributions from each Gaussian with signs and magnitudes
+        contributions = []
+        for gaussian_idx, gaussian in enumerate(self.gaussians[agent_index]):
+            # Compute base Gaussian value
+            gaussian_value = gaussian.log_prob(pos).exp()  # Shape: (batch_dim,)
+            
+            # Apply sign and magnitude
+            sign = self.gaussian_signs[agent_index][gaussian_idx]  # Shape: (batch_dim,)
+            magnitude = self.gaussian_magnitudes[agent_index][gaussian_idx]  # Shape: (batch_dim,)
+            
+            # Multiply by sign and magnitude
+            contribution = gaussian_value * sign * magnitude  # Shape: (batch_dim,)
+            contributions.append(contribution)
+        
+        # Sum all contributions
+        v = torch.stack(contributions, dim=-1).sum(-1)  # Shape: (batch_dim,)
+        
         if norm:
-            v = v / self.max_pdf[:, agent_index]
+            # Normalize to [0, 1] range: (v - min_pdf) / (max_pdf - min_pdf)
+            min_pdf = self.min_pdf[:, agent_index]  # Shape: (batch_dim,)
+            max_pdf = self.max_pdf[:, agent_index]  # Shape: (batch_dim,)
+            pdf_range = max_pdf - min_pdf
+            # Avoid division by zero
+            epsilon = 1e-8
+            pdf_range = torch.clamp(pdf_range, min=epsilon)
+            v = (v - min_pdf) / pdf_range
+            # Clamp to [0, 1] to handle any numerical issues
+            v = torch.clamp(v, min=0.0, max=1.0)
 
         v[out_of_bounds] = 0
 
@@ -491,12 +660,35 @@ class Scenario(BaseScenario):
 
         pos = pos.unsqueeze(1).expand(pos.shape[0], self.world.batch_dim, 2)
 
-        v = torch.stack(
-            [gaussian.log_prob(pos).exp() for gaussian in self.gaussians[agent_index]],
-            dim=-1,
-        ).sum(-1)[:, env_index]
+        # Compute contributions from each Gaussian with signs and magnitudes
+        contributions = []
+        for gaussian_idx, gaussian in enumerate(self.gaussians[agent_index]):
+            # Compute base Gaussian value
+            gaussian_value = gaussian.log_prob(pos).exp()  # Shape: (n_points, batch_dim)
+            
+            # Apply sign and magnitude for this environment
+            sign = self.gaussian_signs[agent_index][gaussian_idx][env_index]  # Scalar
+            magnitude = self.gaussian_magnitudes[agent_index][gaussian_idx][env_index]  # Scalar
+            
+            # Multiply by sign and magnitude
+            contribution = gaussian_value * sign * magnitude  # Shape: (n_points, batch_dim)
+            contributions.append(contribution)
+        
+        # Sum all contributions and extract the environment index
+        v = torch.stack(contributions, dim=-1).sum(-1)[:, env_index]  # Shape: (n_points,)
+        
         if norm:
-            v = v / self.max_pdf[env_index, agent_index]
+            # Normalize to [0, 1] range: (v - min_pdf) / (max_pdf - min_pdf)
+            min_pdf = self.min_pdf[env_index, agent_index]  # Scalar
+            max_pdf = self.max_pdf[env_index, agent_index]  # Scalar
+            pdf_range = max_pdf - min_pdf
+            # Avoid division by zero
+            epsilon = 1e-8
+            if pdf_range < epsilon:
+                pdf_range = epsilon
+            v = (v - min_pdf) / pdf_range
+            # Clamp to [0, 1] to handle any numerical issues
+            v = torch.clamp(v, min=0.0, max=1.0)
 
         v[out_of_bounds] = 0
 
@@ -515,6 +707,7 @@ class Scenario(BaseScenario):
                 pos = torch.stack((xgrid, ygrid), dim=-1).reshape(-1, 2)
                 sample = self.sample_single_env(pos, env_index, agent_index=agent_idx, norm=False)
                 self.max_pdf[env_index, agent_idx] = sample.max()
+                self.min_pdf[env_index, agent_idx] = sample.min()
             else:
                 for x in xpoints:
                     for y in ypoints:
@@ -523,6 +716,7 @@ class Scenario(BaseScenario):
                         ).repeat(self.world.batch_dim, 1)
                         sample = self.sample(pos, agent_index=agent_idx, norm=False)
                         self.max_pdf[:, agent_idx] = torch.maximum(self.max_pdf[:, agent_idx], sample)
+                        self.min_pdf[:, agent_idx] = torch.minimum(self.min_pdf[:, agent_idx], sample)
 
     def _calculate_side_plot_extents(self):
         """
