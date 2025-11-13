@@ -45,6 +45,133 @@ SOFTMIN_TAU = 0.1
 DEFAULT_NORMALIZATION_INTERVAL = 1
 DEFAULT_RENDER_UPDATE_INTERVAL = 1
 
+
+class PerlinNoise:
+    """
+    Simplified Perlin noise generator for smooth, natural-looking parameter evolution.
+    Similar to p5.js noise() function, generates smooth pseudo-random values.
+    """
+    
+    def __init__(self, seed: Optional[int] = None):
+        """Initialize Perlin noise with optional seed."""
+        self.rng = random.Random(seed) if seed is not None else random.Random()
+        # Permutation table for gradient vectors
+        self.permutation = list(range(256))
+        self.rng.shuffle(self.permutation)
+        self.permutation = self.permutation * 2
+    
+    def _fade(self, t: float) -> float:
+        """Smooth interpolation function (6t^5 - 15t^4 + 10t^3)."""
+        return t * t * t * (t * (t * 6 - 15) + 10)
+    
+    def _lerp(self, a: float, b: float, t: float) -> float:
+        """Linear interpolation."""
+        return a + t * (b - a)
+    
+    def _grad(self, hash_val: int, x: float, y: float, z: float = 0.0) -> float:
+        """Gradient function for 3D noise."""
+        h = hash_val & 15
+        u = x if h < 8 else y
+        v = y if h < 4 else (x if h == 12 or h == 14 else z)
+        return (u if (h & 1) == 0 else -u) + (v if (h & 2) == 0 else -v)
+    
+    def noise_2d(self, x: float, y: float) -> float:
+        """Generate 2D Perlin noise value in range [-1, 1]."""
+        # Find unit cube that contains the point
+        X = int(x) & 255
+        Y = int(y) & 255
+        
+        # Get relative x, y coordinates of point in that cube
+        x -= int(x)
+        y -= int(y)
+        
+        # Compute fade curves for each coordinate
+        u = self._fade(x)
+        v = self._fade(y)
+        
+        # Hash coordinates of the 4 square corners
+        A = self.permutation[X] + Y
+        AA = self.permutation[A]
+        AB = self.permutation[A + 1]
+        B = self.permutation[X + 1] + Y
+        BA = self.permutation[B]
+        BB = self.permutation[B + 1]
+        
+        # And add blended results from 4 corners of the square
+        return self._lerp(
+            self._lerp(
+                self._grad(self.permutation[AA], x, y, 0),
+                self._grad(self.permutation[BA], x - 1, y, 0),
+                u
+            ),
+            self._lerp(
+                self._grad(self.permutation[AB], x, y - 1, 0),
+                self._grad(self.permutation[BB], x - 1, y - 1, 0),
+                u
+            ),
+            v
+        )
+    
+    def noise_3d(self, x: float, y: float, z: float) -> float:
+        """Generate 3D Perlin noise value in range [-1, 1]."""
+        # Find unit cube that contains the point
+        X = int(x) & 255
+        Y = int(y) & 255
+        Z = int(z) & 255
+        
+        # Get relative x, y, z coordinates of point in that cube
+        x -= int(x)
+        y -= int(y)
+        z -= int(z)
+        
+        # Compute fade curves for each coordinate
+        u = self._fade(x)
+        v = self._fade(y)
+        w = self._fade(z)
+        
+        # Hash coordinates of the 8 cube corners
+        A = self.permutation[X] + Y
+        AA = self.permutation[A] + Z
+        AB = self.permutation[A + 1] + Z
+        B = self.permutation[X + 1] + Y
+        BA = self.permutation[B] + Z
+        BB = self.permutation[B + 1] + Z
+        
+        # And add blended results from 8 corners of the cube
+        return self._lerp(
+            self._lerp(
+                self._lerp(
+                    self._grad(self.permutation[AA], x, y, z),
+                    self._grad(self.permutation[BA], x - 1, y, z),
+                    u
+                ),
+                self._lerp(
+                    self._grad(self.permutation[AB], x, y - 1, z),
+                    self._grad(self.permutation[BB], x - 1, y - 1, z),
+                    u
+                ),
+                v
+            ),
+            self._lerp(
+                self._lerp(
+                    self._grad(self.permutation[AA + 1], x, y, z - 1),
+                    self._grad(self.permutation[BA + 1], x - 1, y, z - 1),
+                    u
+                ),
+                self._lerp(
+                    self._grad(self.permutation[AB + 1], x, y - 1, z - 1),
+                    self._grad(self.permutation[BB + 1], x - 1, y - 1, z - 1),
+                    u
+                ),
+                v
+            ),
+            w
+        )
+    
+    def noise_1d(self, x: float) -> float:
+        """Generate 1D Perlin noise value in range [-1, 1]."""
+        return self.noise_3d(x, 0.0, 0.0)
+
 NEIGHBOR_OFFSETS = torch.tensor(
     [
         [1.0, 0.0],
@@ -238,7 +365,7 @@ class Scenario(BaseScenario):
 
         self._init_gaussian_structures(world=world, batch_dim=batch_dim, device=device)
         self._init_gaussian_signs_and_magnitudes(batch_dim=batch_dim, device=device)
-        self._refresh_preference_tensors()
+        self._refresh_preference_tensors(device=device)
 
         self._set_agent_colors(world, device)
         self._configure_dispatch_tables()
@@ -265,11 +392,28 @@ class Scenario(BaseScenario):
             raise ValueError(
                 f"Expected {self.n_gaussians} covariance values, got {len(self.covs)}"
             )
-        cov_tensor = torch.tensor(self.covs, device=device, dtype=torch.float32)
-        self._gaussian_precisions = torch.stack(
-            (1.0 / cov_tensor, 1.0 / cov_tensor), dim=-1
-        )  # shape: (n_gaussians, 2)
-        self._gaussian_norm_consts = 1.0 / (2 * math.pi * cov_tensor)
+        
+        # Store covariances per-agent, per-gaussian for dynamic preferences
+        # Initialize with the same value for all agents/gaussians
+        self.gaussian_covs = [
+            [
+                torch.full((batch_dim,), self.covs[gaussian_idx], device=device, dtype=torch.float32)
+                for gaussian_idx in range(self.n_gaussians)
+            ]
+            for _ in range(self.n_agents)
+        ]
+        
+        # Initialize precision and norm constants
+        # For static preferences, use shared values; for dynamic, will be updated per-agent
+        if self.dynamic_preferences:
+            self._update_precision_and_norm_consts(device)
+        else:
+            # Static: use shared precision/norm_consts (old structure for backward compatibility)
+            cov_tensor = torch.tensor(self.covs, device=device, dtype=torch.float32)
+            self._gaussian_precisions = torch.stack(
+                (1.0 / cov_tensor, 1.0 / cov_tensor), dim=-1
+            )  # shape: (n_gaussians, 2)
+            self._gaussian_norm_consts = 1.0 / (2 * math.pi * cov_tensor)  # shape: (n_gaussians,)
 
         # Convert aggregation/distance configs to enums eagerly
         self.topology_view = (
@@ -340,7 +484,27 @@ class Scenario(BaseScenario):
             y_semidim=self.y_semidim,
         )
 
-    def _refresh_preference_tensors(self) -> None:
+    def _update_precision_and_norm_consts(self, device: torch.device) -> None:
+        """Update precision and norm constants from per-agent, per-gaussian covariances."""
+        if not hasattr(self, "gaussian_covs"):
+            return
+        
+        # Stack covariances: (n_agents, n_gaussians, batch_dim)
+        covs_tensor = torch.stack(
+            [torch.stack(agent_covs, dim=0) for agent_covs in self.gaussian_covs],
+            dim=0,
+        )  # (n_agents, n_gaussians, batch_dim)
+        
+        # Compute precisions: 1/cov for each dimension
+        self._gaussian_precisions = torch.stack(
+            (1.0 / covs_tensor, 1.0 / covs_tensor), dim=-1
+        )  # (n_agents, n_gaussians, batch_dim, 2)
+        
+        # Compute norm constants: 1/(2*pi*cov)
+        self._gaussian_norm_consts = 1.0 / (2 * math.pi * covs_tensor)
+        # (n_agents, n_gaussians, batch_dim)
+    
+    def _refresh_preference_tensors(self, device: Optional[torch.device] = None) -> None:
         """Cache stacked Gaussian parameters for fast batched evaluation."""
         if not hasattr(self, "locs"):
             return
@@ -359,6 +523,20 @@ class Scenario(BaseScenario):
             ],
             dim=0,
         )  # (n_agents, n_gaussians, batch_dim)
+        
+        # Update precision and norm constants if covariances are dynamic
+        if self.dynamic_preferences and hasattr(self, "gaussian_covs"):
+            # Use provided device or fall back to self.world.device if available
+            if device is None:
+                if hasattr(self, "world") and self.world is not None:
+                    device = self.world.device
+                else:
+                    # Fallback: try to get device from one of the tensors
+                    if hasattr(self, "locs") and len(self.locs) > 0 and len(self.locs[0]) > 0:
+                        device = self.locs[0][0].device
+                    else:
+                        raise RuntimeError("Cannot determine device for _update_precision_and_norm_consts")
+            self._update_precision_and_norm_consts(device)
 
     def _configure_dispatch_tables(self) -> None:
         self._aggregation_dispatch: Dict[AggregationMethod, Callable[[Tensor], Tensor]] = {
@@ -560,13 +738,29 @@ class Scenario(BaseScenario):
             self.viewport_extent = None
 
     def _init_gaussian_structures(self, world: World, batch_dim: int, device: torch.device) -> None:
-        self.locs = [
-            [
-                torch.zeros((batch_dim, world.dim_p), device=device, dtype=torch.float32)
-                for _ in range(self.n_gaussians)
-            ]
-            for _ in range(self.n_agents)
-        ]
+        # Initialize Gaussian centers to random positions spread across the arena
+        # This ensures they start distributed, not all at the center
+        self.locs = []
+        for agent_idx in range(self.n_agents):
+            agent_locs = []
+            for gaussian_idx in range(self.n_gaussians):
+                x_samples = self._torch_uniform(
+                    (batch_dim, 1),
+                    low=-self.xdim,
+                    high=self.xdim,
+                    device=device,
+                    dtype=torch.float32,
+                )
+                y_samples = self._torch_uniform(
+                    (batch_dim, 1),
+                    low=-self.ydim,
+                    high=self.ydim,
+                    device=device,
+                    dtype=torch.float32,
+                )
+                initial_loc = torch.cat([x_samples, y_samples], dim=-1)
+                agent_locs.append(initial_loc)
+            self.locs.append(agent_locs)
 
     def _init_gaussian_signs_and_magnitudes(self, batch_dim: int, device: torch.device) -> None:
         self.gaussian_signs = []
@@ -596,6 +790,30 @@ class Scenario(BaseScenario):
                 agent_magnitudes.append(magnitude)
             self.gaussian_signs.append(agent_signs)
             self.gaussian_magnitudes.append(agent_magnitudes)
+        
+        # Initialize Perlin noise generators and spatial coordinates after Gaussian structures exist
+        if self.dynamic_preferences and hasattr(self, "locs"):
+            noise_seed = self.seed if self.seed is not None else random.randint(0, 2**31 - 1)
+            self._perlin_noise_generators = {}
+            self._gaussian_noise_coords = {}
+            for agent_idx in range(self.n_agents):
+                for gaussian_idx in range(self.n_gaussians):
+                    # Separate generators for centers (x, y), covariance, signs, magnitudes
+                    key_center = (agent_idx, gaussian_idx, "center")
+                    key_cov = (agent_idx, gaussian_idx, "cov")
+                    key_sign = (agent_idx, gaussian_idx, "sign")
+                    key_magnitude = (agent_idx, gaussian_idx, "magnitude")
+                    # Use different seeds for each parameter to ensure independence
+                    self._perlin_noise_generators[key_center] = PerlinNoise(seed=noise_seed + hash(key_center) % 10000)
+                    self._perlin_noise_generators[key_cov] = PerlinNoise(seed=noise_seed + hash(key_cov) % 10000)
+                    self._perlin_noise_generators[key_sign] = PerlinNoise(seed=noise_seed + hash(key_sign) % 10000)
+                    self._perlin_noise_generators[key_magnitude] = PerlinNoise(seed=noise_seed + hash(key_magnitude) % 10000)
+                    
+                    # Use initial Gaussian center position as fixed spatial coordinate for noise
+                    # This ensures each Gaussian has unique evolution while staying smooth
+                    initial_x = float(self.locs[agent_idx][gaussian_idx][0, X].item())
+                    initial_y = float(self.locs[agent_idx][gaussian_idx][0, Y].item())
+                    self._gaussian_noise_coords[(agent_idx, gaussian_idx)] = (initial_x, initial_y)
 
     def _parse_kwargs_to_configs(self, batch_dim: int, device: torch.device, kwargs: Dict):
         # Core world parameters
@@ -645,6 +863,54 @@ class Scenario(BaseScenario):
         self.preference_drift_speed = float(kwargs.pop("preference_drift_speed", 0.01))
         if self.preference_drift_speed < 0.0:
             raise ValueError("preference_drift_speed must be non-negative")
+        
+        # Perlin noise parameters for natural preference evolution
+        self.perlin_noise_scale = float(kwargs.pop("perlin_noise_scale", 0.15))
+        if self.perlin_noise_scale <= 0.0:
+            raise ValueError("perlin_noise_scale must be positive")
+        self.perlin_noise_speed = float(kwargs.pop("perlin_noise_speed", 0.1))
+        if self.perlin_noise_speed < 0.0:
+            raise ValueError("perlin_noise_speed must be non-negative")
+        
+        # Rate of change scales for each Gaussian parameter
+        # Controls how fast each parameter evolves (higher = faster changes)
+        default_evolution_rates = {
+            "center": 1.0,      # Centers evolve at base rate
+            "covariance": 0.5,  # Covariance evolves slower (half speed)
+            "sign": 0.01,      # Signs evolve very slowly (1% speed)
+            "magnitude": 0.8,   # Magnitudes evolve slightly slower
+        }
+        evolution_rates = kwargs.pop("preference_evolution_rates", default_evolution_rates)
+        if not isinstance(evolution_rates, dict):
+            raise ValueError("preference_evolution_rates must be a dictionary")
+        
+        # Validate and set evolution rates with defaults
+        self.evolution_rate_center = float(evolution_rates.get("center", default_evolution_rates["center"]))
+        self.evolution_rate_covariance = float(evolution_rates.get("covariance", default_evolution_rates["covariance"]))
+        self.evolution_rate_sign = float(evolution_rates.get("sign", default_evolution_rates["sign"]))
+        self.evolution_rate_magnitude = float(evolution_rates.get("magnitude", default_evolution_rates["magnitude"]))
+        
+        # Validate all rates are non-negative
+        for rate_name, rate_value in [
+            ("center", self.evolution_rate_center),
+            ("covariance", self.evolution_rate_covariance),
+            ("sign", self.evolution_rate_sign),
+            ("magnitude", self.evolution_rate_magnitude),
+        ]:
+            if rate_value < 0.0:
+                raise ValueError(f"preference_evolution_rates['{rate_name}'] must be non-negative, got {rate_value}")
+        
+        # Initialize Perlin noise generators for each (agent, gaussian, parameter) combination
+        # This ensures independent evolution paths for each parameter
+        if self.dynamic_preferences:
+            noise_seed = self.seed if self.seed is not None else random.randint(0, 2**31 - 1)
+            self._perlin_noise_generators = {}
+            # Store fixed spatial coordinates for each Gaussian center (for smooth evolution)
+            # Will be initialized after Gaussian structures are created
+            self._gaussian_noise_coords = {}
+            
+            # Track time/step counter for noise evolution
+            self._perlin_time = 0.0
         if isinstance(self.negative_gaussian_ratio, (int, float)):
             if not (0.0 <= self.negative_gaussian_ratio <= 1.0):
                 raise ValueError(f"negative_gaussian_ratio must be in [0, 1], got {self.negative_gaussian_ratio}")
@@ -953,9 +1219,8 @@ class Scenario(BaseScenario):
 
     def _update_dynamic_preferences(self, env_index: int = None) -> None:
         """
-        Applies a random walk to the Gaussian means to simulate
-        'continuous decision making' with evolving preferences,
-        [cite_start]as described in the DAO-COMSOC paper [cite: 1031-1036].
+        Evolves all Gaussian parameters using Perlin noise for natural, terrain-like changes.
+        Updates centers (μ), covariance (σ), signs (s), and magnitudes (m) dynamically.
         """
         if not self.dynamic_preferences:
             return
@@ -963,31 +1228,144 @@ class Scenario(BaseScenario):
         batch_dim = self.world.batch_dim
         device = self.world.device
         target_batch = batch_dim if env_index is None else 1
+        
+        # Update time for Perlin noise evolution
+        self._perlin_time += self.perlin_noise_speed * self.physics_dt
+        
+        # Invalidate side plot cache for dynamic preferences
+        if hasattr(self, "_side_plot_geoms_cache"):
+            if env_index is None:
+                self._side_plot_geoms_cache = [None] * batch_dim
+            else:
+                self._side_plot_geoms_cache[env_index] = None
+        
+        # Invalidate main plot cache
+        if hasattr(self, "_cached_render_geoms"):
+            self._cached_render_geoms = None
 
         for agent_idx in range(self.n_agents):
             for gaussian_idx in range(self.n_gaussians):
-                drift = self._torch_randn(
-                    (target_batch, self.world.dim_p),
-                    device=device,
-                ) * (self.preference_drift_speed * self.physics_dt)
-
+                # Get noise generators for this (agent, gaussian) combination
+                key_center = (agent_idx, gaussian_idx, "center")
+                key_cov = (agent_idx, gaussian_idx, "cov")
+                key_sign = (agent_idx, gaussian_idx, "sign")
+                key_magnitude = (agent_idx, gaussian_idx, "magnitude")
+                
+                noise_center = self._perlin_noise_generators[key_center]
+                noise_cov = self._perlin_noise_generators[key_cov]
+                noise_sign = self._perlin_noise_generators[key_sign]
+                noise_magnitude = self._perlin_noise_generators[key_magnitude]
+                
+                # Get current values
                 loc_tensor = self.locs[agent_idx][gaussian_idx]
+                cov_tensor = self.gaussian_covs[agent_idx][gaussian_idx]
+                sign_tensor = self.gaussian_signs[agent_idx][gaussian_idx]
+                magnitude_tensor = self.gaussian_magnitudes[agent_idx][gaussian_idx]
+                
+                # Update centers (μ) using 3D noise: (fixed_x, fixed_y, time)
+                # Use fixed spatial coordinates for each Gaussian to ensure smooth evolution
+                # This prevents jumps when centers move
+                fixed_x, fixed_y = self._gaussian_noise_coords[(agent_idx, gaussian_idx)]
                 if env_index is None:
-                    loc_tensor = loc_tensor + drift
+                    for batch_idx in range(batch_dim):
+                        # Sample noise at fixed spatial coordinates + time
+                        noise_x = noise_center.noise_3d(
+                            fixed_x * self.perlin_noise_scale,
+                            fixed_y * self.perlin_noise_scale,
+                            self._perlin_time
+                        )
+                        noise_y = noise_center.noise_3d(
+                            (fixed_x + 100) * self.perlin_noise_scale,  # Offset for independence
+                            (fixed_y + 100) * self.perlin_noise_scale,
+                            self._perlin_time
+                        )
+                        
+                        # Scale noise by drift speed and apply, with evolution rate scaling
+                        drift_x = noise_x * self.preference_drift_speed * self.physics_dt * self.evolution_rate_center
+                        drift_y = noise_y * self.preference_drift_speed * self.physics_dt * self.evolution_rate_center
+                        loc_tensor[batch_idx, X] += drift_x
+                        loc_tensor[batch_idx, Y] += drift_y
+                        
+                        # Update covariance (σ) using 1D noise (time) with evolution rate scaling
+                        noise_cov_val = noise_cov.noise_1d(self._perlin_time * self.evolution_rate_covariance + gaussian_idx * 10)
+                        # Map from [-1, 1] to [0.05, 0.3] range
+                        # Interpolate smoothly towards target
+                        current_cov = float(cov_tensor[batch_idx].item())
+                        target_cov = 0.05 + (noise_cov_val + 1.0) / 2.0 * (0.3 - 0.05)
+                        new_cov = current_cov + (target_cov - current_cov) * self.evolution_rate_covariance
+                        cov_tensor[batch_idx] = new_cov
+                        
+                        # Update sign (s) using very smooth, gradual interpolation with evolution rate scaling
+                        noise_sign_val = noise_sign.noise_1d(self._perlin_time * self.evolution_rate_sign + gaussian_idx * 20)
+                        # Current sign value is smoothly interpolated towards target
+                        current_sign = float(sign_tensor[batch_idx].item())
+                        target_sign = math.tanh(noise_sign_val * 0.5)  # Very gentle target
+                        # Smooth interpolation scaled by evolution rate
+                        smooth_sign = current_sign + (target_sign - current_sign) * self.evolution_rate_sign
+                        sign_tensor[batch_idx] = smooth_sign
+                        
+                        # Update magnitude (m) using noise with evolution rate scaling
+                        noise_mag_val = noise_magnitude.noise_1d(self._perlin_time * self.evolution_rate_magnitude + gaussian_idx * 30)
+                        # Interpolate smoothly towards target
+                        current_magnitude = float(magnitude_tensor[batch_idx].item())
+                        target_magnitude = 0.5 + (noise_mag_val + 1.0) / 2.0 * (1.5 - 0.5)
+                        new_magnitude = current_magnitude + (target_magnitude - current_magnitude) * self.evolution_rate_magnitude
+                        magnitude_tensor[batch_idx] = new_magnitude
+                    
+                    # Clamp positions to bounds
                     if self.wrap_borders:
                         self._wrap_position_tensor(loc_tensor, self.xdim, self.ydim)
                     else:
                         loc_tensor[:, X].clamp_(-self.xdim, self.xdim)
                         loc_tensor[:, Y].clamp_(-self.ydim, self.ydim)
-                    self.locs[agent_idx][gaussian_idx] = loc_tensor
                 else:
-                    loc_slice = loc_tensor[env_index : env_index + 1] + drift
+                    # Single environment update
+                    # Use fixed spatial coordinates for smooth evolution
+                    fixed_x, fixed_y = self._gaussian_noise_coords[(agent_idx, gaussian_idx)]
+                    
+                    noise_x = noise_center.noise_3d(
+                        fixed_x * self.perlin_noise_scale,
+                        fixed_y * self.perlin_noise_scale,
+                        self._perlin_time
+                    )
+                    noise_y = noise_center.noise_3d(
+                        (fixed_x + 100) * self.perlin_noise_scale,
+                        (fixed_y + 100) * self.perlin_noise_scale,
+                        self._perlin_time
+                    )
+                    
+                    drift_x = noise_x * self.preference_drift_speed * self.physics_dt * self.evolution_rate_center
+                    drift_y = noise_y * self.preference_drift_speed * self.physics_dt * self.evolution_rate_center
+                    loc_tensor[env_index, X] += drift_x
+                    loc_tensor[env_index, Y] += drift_y
+                    
+                    # Update covariance with evolution rate scaling
+                    noise_cov_val = noise_cov.noise_1d(self._perlin_time * self.evolution_rate_covariance + gaussian_idx * 10)
+                    current_cov = float(cov_tensor[env_index].item())
+                    target_cov = 0.05 + (noise_cov_val + 1.0) / 2.0 * (0.3 - 0.05)
+                    new_cov = current_cov + (target_cov - current_cov) * self.evolution_rate_covariance
+                    cov_tensor[env_index] = new_cov
+                    
+                    # Update sign using smooth interpolation with evolution rate scaling
+                    noise_sign_val = noise_sign.noise_1d(self._perlin_time * self.evolution_rate_sign + gaussian_idx * 20)
+                    current_sign = float(sign_tensor[env_index].item())
+                    target_sign = math.tanh(noise_sign_val * 0.5)  # Very gentle target
+                    smooth_sign = current_sign + (target_sign - current_sign) * self.evolution_rate_sign
+                    sign_tensor[env_index] = smooth_sign
+                    
+                    # Update magnitude with evolution rate scaling
+                    noise_mag_val = noise_magnitude.noise_1d(self._perlin_time * self.evolution_rate_magnitude + gaussian_idx * 30)
+                    current_magnitude = float(magnitude_tensor[env_index].item())
+                    target_magnitude = 0.5 + (noise_mag_val + 1.0) / 2.0 * (1.5 - 0.5)
+                    new_magnitude = current_magnitude + (target_magnitude - current_magnitude) * self.evolution_rate_magnitude
+                    magnitude_tensor[env_index] = new_magnitude
+                    
+                    # Clamp positions
                     if self.wrap_borders:
-                        self._wrap_position_tensor(loc_slice, self.xdim, self.ydim)
+                        self._wrap_position_tensor(loc_tensor[env_index:env_index+1], self.xdim, self.ydim)
                     else:
-                        loc_slice[:, X].clamp_(-self.xdim, self.xdim)
-                        loc_slice[:, Y].clamp_(-self.ydim, self.ydim)
-                    loc_tensor[env_index : env_index + 1] = loc_slice
+                        loc_tensor[env_index, X].clamp_(-self.xdim, self.xdim)
+                        loc_tensor[env_index, Y].clamp_(-self.ydim, self.ydim)
 
         self._refresh_preference_tensors()
         if self.norm:
@@ -1023,6 +1401,8 @@ class Scenario(BaseScenario):
 
         if env_index is None:
             self._rewind_rngs()
+            # Don't reset Perlin noise time counter - let it continue smoothly
+            # This ensures continuous evolution even after world resets
 
         def _clear_histories(index: Optional[int]) -> None:
             if index is None:
@@ -1042,65 +1422,69 @@ class Scenario(BaseScenario):
         if env_index is None:
             self.step_count = 0
 
-        # Randomize Gaussian centers
-        target_batch = batch_dim if env_index is None else 1
-        for agent_idx in range(self.n_agents):
-            for gaussian_idx in range(self.n_gaussians):
-                x_samples = self._torch_uniform(
-                    (target_batch, 1),
-                    low=-self.xdim,
-                    high=self.xdim,
-                    device=device,
-                    dtype=torch.float32,
-                )
-                y_samples = self._torch_uniform(
-                    (target_batch, 1),
-                    low=-self.ydim,
-                    high=self.ydim,
-                    device=device,
-                    dtype=torch.float32,
-                )
-                new_loc = torch.cat([x_samples, y_samples], dim=-1)
-                if env_index is None:
-                    self.locs[agent_idx][gaussian_idx] = new_loc
-                else:
-                    self.locs[agent_idx][gaussian_idx][env_index] = new_loc[0]
+        # For dynamic preferences, keep current Gaussian parameters and let them evolve smoothly
+        # For static preferences, reset to random initial values
+        if not self.dynamic_preferences:
+            # Randomize Gaussian centers
+            target_batch = batch_dim if env_index is None else 1
+            for agent_idx in range(self.n_agents):
+                for gaussian_idx in range(self.n_gaussians):
+                    x_samples = self._torch_uniform(
+                        (target_batch, 1),
+                        low=-self.xdim,
+                        high=self.xdim,
+                        device=device,
+                        dtype=torch.float32,
+                    )
+                    y_samples = self._torch_uniform(
+                        (target_batch, 1),
+                        low=-self.ydim,
+                        high=self.ydim,
+                        device=device,
+                        dtype=torch.float32,
+                    )
+                    new_loc = torch.cat([x_samples, y_samples], dim=-1)
+                    if env_index is None:
+                        self.locs[agent_idx][gaussian_idx] = new_loc
+                    else:
+                        self.locs[agent_idx][gaussian_idx][env_index] = new_loc[0]
 
-        # Re-initialize Gaussian signs and magnitudes on reset
-        for agent_idx in range(self.n_agents):
-            ratio = (
-                self.negative_gaussian_ratio
-                if isinstance(self.negative_gaussian_ratio, (int, float))
-                else self.negative_gaussian_ratio[agent_idx]
-            )
-            n_negative = int(round(ratio * self.n_gaussians))
-            n_positive = self.n_gaussians - n_negative
-            signs_list = [-1] * n_negative + [1] * n_positive
-            self._python_rng.shuffle(signs_list)
+            # Re-initialize Gaussian signs and magnitudes on reset
+            for agent_idx in range(self.n_agents):
+                ratio = (
+                    self.negative_gaussian_ratio
+                    if isinstance(self.negative_gaussian_ratio, (int, float))
+                    else self.negative_gaussian_ratio[agent_idx]
+                )
+                n_negative = int(round(ratio * self.n_gaussians))
+                n_positive = self.n_gaussians - n_negative
+                signs_list = [-1] * n_negative + [1] * n_positive
+                self._python_rng.shuffle(signs_list)
 
-            for gaussian_idx, sign in enumerate(signs_list):
-                if env_index is None:
-                    self.gaussian_signs[agent_idx][gaussian_idx][:] = sign
-                    if self.gaussian_magnitudes_provided is None:
-                        new_magnitude = self._torch_uniform(
-                            (batch_dim,),
-                            low=0.5,
-                            high=1.5,
-                            device=device,
-                            dtype=torch.float32,
-                        )
-                        self.gaussian_magnitudes[agent_idx][gaussian_idx][:] = new_magnitude
-                else:
-                    self.gaussian_signs[agent_idx][gaussian_idx][env_index] = sign
-                    if self.gaussian_magnitudes_provided is None:
-                        new_magnitude = self._torch_uniform(
-                            (1,),
-                            low=0.5,
-                            high=1.5,
-                            device=device,
-                            dtype=torch.float32,
-                        )
-                        self.gaussian_magnitudes[agent_idx][gaussian_idx][env_index] = new_magnitude[0]
+                for gaussian_idx, sign in enumerate(signs_list):
+                    if env_index is None:
+                        self.gaussian_signs[agent_idx][gaussian_idx][:] = sign
+                        if self.gaussian_magnitudes_provided is None:
+                            new_magnitude = self._torch_uniform(
+                                (batch_dim,),
+                                low=0.5,
+                                high=1.5,
+                                device=device,
+                                dtype=torch.float32,
+                            )
+                            self.gaussian_magnitudes[agent_idx][gaussian_idx][:] = new_magnitude
+                    else:
+                        self.gaussian_signs[agent_idx][gaussian_idx][env_index] = sign
+                        if self.gaussian_magnitudes_provided is None:
+                            new_magnitude = self._torch_uniform(
+                                (1,),
+                                low=0.5,
+                                high=1.5,
+                                device=device,
+                                dtype=torch.float32,
+                            )
+                            self.gaussian_magnitudes[agent_idx][gaussian_idx][env_index] = new_magnitude[0]
+        # For dynamic preferences, parameters persist and continue evolving - no reset needed
 
         self._refresh_preference_tensors()
 
@@ -1196,16 +1580,99 @@ class Scenario(BaseScenario):
             adjusted[:, Y].clamp_(-self.world.y_semidim, self.world.y_semidim)
 
         means = self._gaussian_means[agent_index]  # (G, B, 2)
-        signs = self._gaussian_signs_tensor[agent_index]
-        magnitudes = self._gaussian_magnitudes_tensor[agent_index]
-        precision = self._gaussian_precisions.unsqueeze(1)  # (G, 1, 2)
-        norm_consts = self._gaussian_norm_consts.unsqueeze(1)  # (G, 1)
+        signs = self._gaussian_signs_tensor[agent_index]  # (G, B)
+        magnitudes = self._gaussian_magnitudes_tensor[agent_index]  # (G, B)
+        
+        # Handle both static (shared) and dynamic (per-agent) precision/norm_consts
+        if self.dynamic_preferences and hasattr(self, "_gaussian_precisions") and self._gaussian_precisions.dim() == 4:
+            # Dynamic: (n_agents, n_gaussians, batch_dim, 2)
+            precision = self._gaussian_precisions[agent_index]  # (G, B, 2)
+            norm_consts = self._gaussian_norm_consts[agent_index]  # (G, B)
+        else:
+            # Static: (n_gaussians, 2) or fallback to old structure
+            if hasattr(self, "_gaussian_precisions") and self._gaussian_precisions.dim() == 2:
+                precision = self._gaussian_precisions.unsqueeze(1)  # (G, 1, 2)
+                norm_consts = self._gaussian_norm_consts.unsqueeze(1)  # (G, 1)
+                # For static, signs and magnitudes need to be broadcast to match
+                if signs.dim() == 1:
+                    signs = signs.unsqueeze(1)  # (G, 1)
+                if magnitudes.dim() == 1:
+                    magnitudes = magnitudes.unsqueeze(1)  # (G, 1)
+            else:
+                # Fallback: use default cov
+                cov_tensor = torch.tensor(self.covs, device=self.world.device, dtype=torch.float32)
+                precision = torch.stack((1.0 / cov_tensor, 1.0 / cov_tensor), dim=-1).unsqueeze(1)  # (G, 1, 2)
+                norm_consts = (1.0 / (2 * math.pi * cov_tensor)).unsqueeze(1)  # (G, 1)
+                if signs.dim() == 1:
+                    signs = signs.unsqueeze(1)  # (G, 1)
+                if magnitudes.dim() == 1:
+                    magnitudes = magnitudes.unsqueeze(1)  # (G, 1)
 
-        diff = adjusted.unsqueeze(0) - means
+        # adjusted: (N, 2) where N can be batch_dim or grid_size * batch_dim
+        # means: (G, batch_dim, 2)
+        # We need to handle broadcasting correctly
+        N = adjusted.shape[0]
+        B = means.shape[1]  # batch_dim
+        
+        if N == B:
+            # Standard case: evaluating batch_dim positions
+            diff = adjusted.unsqueeze(0) - means  # (1, B, 2) - (G, B, 2) -> (G, B, 2)
+        else:
+            # Grid search case: evaluating N positions (N = grid_size * batch_dim)
+            # Expand means to match: (G, B, 2) -> (G, 1, B, 2) -> (G, N//B, B, 2) -> (G, N, 2)
+            # Actually simpler: expand means to (G, N, 2) by repeating batch_dim
+            if N % B == 0:
+                # Repeat means along batch dimension
+                means_expanded = means.repeat_interleave(N // B, dim=1)  # (G, N, 2)
+                diff = adjusted.unsqueeze(0) - means_expanded  # (1, N, 2) - (G, N, 2) -> (G, N, 2)
+            else:
+                raise ValueError(f"Position tensor length {N} must be a multiple of batch_dim {B}")
+        
         diff = self._wrap_difference_tensor(diff)
-        quad = (diff * diff * precision).sum(dim=-1)
-        pdf = torch.exp(-0.5 * quad) * norm_consts
-        values = (pdf * signs * magnitudes).sum(dim=0)
+        
+        # Handle precision shape: if (G, B, 2), expand to (G, N, 2); if (G, 1, 2), broadcast
+        if precision.dim() == 3:
+            if precision.shape[1] == 1:
+                # Static: (G, 1, 2) -> expand to (G, N, 2)
+                precision_expanded = precision.expand(-1, N, -1)  # (G, N, 2)
+                norm_consts_expanded = norm_consts.expand(-1, N)  # (G, N)
+            else:
+                # Dynamic: (G, B, 2) -> expand to (G, N, 2)
+                if N == B:
+                    precision_expanded = precision
+                    norm_consts_expanded = norm_consts
+                else:
+                    precision_expanded = precision.repeat_interleave(N // B, dim=1)  # (G, N, 2)
+                    norm_consts_expanded = norm_consts.repeat_interleave(N // B, dim=1)  # (G, N)
+        else:
+            precision_expanded = precision.unsqueeze(1).expand(-1, N, -1)  # (G, N, 2)
+            norm_consts_expanded = norm_consts.unsqueeze(1).expand(-1, N)  # (G, N)
+        
+        quad = (diff * diff * precision_expanded).sum(dim=-1)  # (G, N)
+        pdf = torch.exp(-0.5 * quad) * norm_consts_expanded  # (G, N)
+        
+        # Expand signs and magnitudes to match: (G, B) or (G, 1) -> (G, N)
+        if signs.shape[1] == 1:
+            signs_expanded = signs.expand(-1, N)  # (G, N)
+        elif signs.shape[1] == B:
+            if N == B:
+                signs_expanded = signs
+            else:
+                signs_expanded = signs.repeat_interleave(N // B, dim=1)  # (G, N)
+        else:
+            signs_expanded = signs
+        
+        if magnitudes.shape[1] == 1:
+            magnitudes_expanded = magnitudes.expand(-1, N)  # (G, N)
+        elif magnitudes.shape[1] == B:
+            if N == B:
+                magnitudes_expanded = magnitudes
+            else:
+                magnitudes_expanded = magnitudes.repeat_interleave(N // B, dim=1)  # (G, N)
+        else:
+            magnitudes_expanded = magnitudes
+        
+        values = (pdf * signs_expanded * magnitudes_expanded).sum(dim=0)  # (N,)
 
         is_adversarial = False
         if (
@@ -1284,13 +1751,29 @@ class Scenario(BaseScenario):
         means = self._gaussian_means[agent_index, :, env_index, :]  # (G, 2)
         signs = self._gaussian_signs_tensor[agent_index, :, env_index]
         magnitudes = self._gaussian_magnitudes_tensor[agent_index, :, env_index]
-        precision = self._gaussian_precisions  # (G, 2)
+        
+        # Handle both static (shared) and dynamic (per-agent) precision/norm_consts
+        if self.dynamic_preferences and hasattr(self, "_gaussian_precisions") and self._gaussian_precisions.dim() == 4:
+            # Dynamic: (n_agents, n_gaussians, batch_dim, 2)
+            precision = self._gaussian_precisions[agent_index, :, env_index, :]  # (G, 2)
+            norm_consts = self._gaussian_norm_consts[agent_index, :, env_index]  # (G,)
+        else:
+            # Static: (n_gaussians, 2) or fallback to old structure
+            if hasattr(self, "_gaussian_precisions") and self._gaussian_precisions.dim() == 2:
+                precision = self._gaussian_precisions  # (G, 2)
+                norm_consts = self._gaussian_norm_consts  # (G,)
+            else:
+                # Fallback: use default cov
+                cov_tensor = torch.tensor(self.covs, device=device, dtype=torch.float32)
+                precision = torch.stack((1.0 / cov_tensor, 1.0 / cov_tensor), dim=-1)  # (G, 2)
+                norm_consts = 1.0 / (2 * math.pi * cov_tensor)  # (G,)
 
-        diff = adjusted.unsqueeze(1) - means.unsqueeze(0)
+        diff = adjusted.unsqueeze(1) - means.unsqueeze(0)  # (N, 1, 2) - (1, G, 2) -> (N, G, 2)
         diff = self._wrap_difference_tensor(diff)
-        quad = (diff * diff * precision.unsqueeze(0)).sum(dim=-1)
-        pdf = torch.exp(-0.5 * quad) * self._gaussian_norm_consts.unsqueeze(0)
-        values = (pdf * signs.unsqueeze(0) * magnitudes.unsqueeze(0)).sum(dim=-1)
+        quad = (diff * diff * precision.unsqueeze(0)).sum(dim=-1)  # (N, G)
+        pdf = torch.exp(-0.5 * quad) * norm_consts.unsqueeze(0)  # (N, G)
+        # signs and magnitudes are already (G,) for single env, so unsqueeze(0) gives (1, G) which broadcasts correctly
+        values = (pdf * signs.unsqueeze(0) * magnitudes.unsqueeze(0)).sum(dim=-1)  # (N,)
 
         is_adversarial = False
         if (
@@ -1390,8 +1873,19 @@ class Scenario(BaseScenario):
         means = self._gaussian_means[agent_index]
         signs = self._gaussian_signs_tensor[agent_index]
         magnitudes = self._gaussian_magnitudes_tensor[agent_index]
-        precision = self._gaussian_precisions.unsqueeze(1)
-        norm_consts = self._gaussian_norm_consts.unsqueeze(1)
+        # Handle both static (shared) and dynamic (per-agent) precision/norm_consts
+        if self.dynamic_preferences and hasattr(self, "_gaussian_precisions") and self._gaussian_precisions.dim() == 4:
+            precision = self._gaussian_precisions[agent_index]  # (G, B, 2)
+            norm_consts = self._gaussian_norm_consts[agent_index]  # (G, B)
+        else:
+            if hasattr(self, "_gaussian_precisions") and self._gaussian_precisions.dim() == 2:
+                precision = self._gaussian_precisions.unsqueeze(1)  # (G, 1, 2)
+                norm_consts = self._gaussian_norm_consts.unsqueeze(1)  # (G, 1)
+            else:
+                # Fallback: use default cov
+                cov_tensor = torch.tensor(self.covs, device=self.world.device, dtype=torch.float32)
+                precision = torch.stack((1.0 / cov_tensor, 1.0 / cov_tensor), dim=-1).unsqueeze(1)  # (G, 1, 2)
+                norm_consts = (1.0 / (2 * math.pi * cov_tensor)).unsqueeze(1)  # (G, 1)
 
         diff = adjusted.unsqueeze(0) - means  # (G, B, 2)
         diff = self._wrap_difference_tensor(diff)
@@ -2858,8 +3352,10 @@ class Scenario(BaseScenario):
         if not self.show_side_plots:
             return ()
 
+        # For static preferences, cache permanently (don't regenerate)
+        # For dynamic preferences, cache is invalidated in _update_dynamic_preferences
         cached = self._side_plot_geoms_cache[env_index]
-        if cached is not None:
+        if cached is not None and not self.dynamic_preferences:
             return cached
 
         import numpy as np
@@ -2993,11 +3489,14 @@ class Scenario(BaseScenario):
         from vmas.simulator.rendering import render_function_util
 
         # Topology visualization based on topology_view mode
+        # For static preferences, cache permanently; for dynamic, respect update interval
         if (
             self.fast_mode
             and self._cached_render_geoms is not None
-            and (self.step_count - self._last_render_update_step)
-            < self.render_update_interval
+            and (
+                not self.dynamic_preferences  # Static: always use cache
+                or (self.step_count - self._last_render_update_step) < self.render_update_interval  # Dynamic: respect interval
+            )
         ):
             return self._cached_render_geoms
 
@@ -3185,6 +3684,18 @@ if __name__ == "__main__":
         side_plot_padding=2.0,  # Increase if plots are still cropped (try 2.5 or 3.0)
         border_width=0.2,  # Spacing/gap between main plot and side plots (creates blank space)
         wrap_borders=False,
+        # Dynamic preferences with Perlin noise
+        dynamic_preferences=True,
+        perlin_noise_scale=0.15,  # Spatial frequency of noise changes
+        perlin_noise_speed=0.1,  # Time evolution speed
+        preference_drift_speed=0.01,  # Movement speed multiplier
+        # Control rate of change for each Gaussian parameter (higher = faster changes)
+        preference_evolution_rates={
+            "center": 1.0,      # Centers evolve at base rate
+            "covariance": 0.5,  # Covariance evolves slower (half speed)
+            "sign": 0.01,       # Signs evolve very slowly (1% speed) - practically imperceptible
+            "magnitude": 0.8,   # Magnitudes evolve slightly slower
+        },
         # Convergence detection parameters
         convergence_threshold=0.01,
         convergence_window=10,
