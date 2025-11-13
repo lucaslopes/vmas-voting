@@ -391,6 +391,15 @@ class Scenario(BaseScenario):
             AggregationMethod.WEIGHTED_MEAN: self._sensitivity_weighted_mean,
         }
 
+        # Unified dispatch for ideal outcome methods that overlap with aggregation methods
+        self._ideal_outcome_dispatch: Dict[
+            IdealOutcomeMethod, Callable[[Tensor], Tensor]
+        ] = {
+            IdealOutcomeMethod.CENTROID: self._outcome_mean,
+            IdealOutcomeMethod.MEDIAN: self._outcome_median,
+            IdealOutcomeMethod.GEOMETRIC_MEDIAN: self._outcome_geometric_median,
+        }
+
     def _initialize_runtime_state(
         self, world: World, batch_dim: int, device: torch.device
     ) -> None:
@@ -2138,12 +2147,12 @@ class Scenario(BaseScenario):
             Ideal outcome position tensor of shape (batch_dim, 2)
         """
         method_enum = self.ideal_outcome_method
-        if method_enum is IdealOutcomeMethod.CENTROID:
-            return self._ideal_centroid(agent_positions)
-        if method_enum is IdealOutcomeMethod.MEDIAN:
-            return self._ideal_median(agent_positions)
-        if method_enum is IdealOutcomeMethod.GEOMETRIC_MEDIAN:
-            return self._ideal_geometric_median(agent_positions)
+        
+        # Check if method maps to a unified aggregation method
+        if method_enum in self._ideal_outcome_dispatch:
+            return self._ideal_outcome_dispatch[method_enum](agent_positions)
+        
+        # Handle specialized ideal outcome methods
         if method_enum is IdealOutcomeMethod.MAXIMIN:
             return self._ideal_maximin(agent_positions)
         if method_enum is IdealOutcomeMethod.MINIMAX_DISTANCE:
@@ -2154,42 +2163,10 @@ class Scenario(BaseScenario):
             return self._ideal_social_welfare(agent_positions)
         if method_enum is IdealOutcomeMethod.NASH:
             return self._ideal_nash(agent_positions)
-        return self._ideal_centroid(agent_positions)
+        
+        # Default fallback to mean/centroid
+        return self._outcome_mean(agent_positions)
 
-    def _ideal_centroid(self, agent_positions: Tensor) -> Tensor:
-        return agent_positions.mean(dim=0)
-
-    def _ideal_median(self, agent_positions: Tensor) -> Tensor:
-        return agent_positions.median(dim=0)[0]
-
-    def _ideal_geometric_median(self, agent_positions: Tensor) -> Tensor:
-        outcome_pos = agent_positions.mean(dim=0)
-        max_iterations = 50
-        tolerance = 1e-6
-        epsilon = 1e-8
-        for _ in range(max_iterations):
-            diff = agent_positions - outcome_pos.unsqueeze(0)
-            diff = self._wrap_difference_tensor(
-                diff,
-                max_x=self.xdim - self.agent_radius,
-                max_y=self.ydim - self.agent_radius,
-            )
-            distances = torch.linalg.vector_norm(diff, dim=-1)
-            distances = torch.clamp(distances, min=epsilon)
-            weights = 1.0 / distances
-            weighted_sum = (agent_positions * weights.unsqueeze(-1)).sum(dim=0)
-            weight_sum = weights.sum(dim=0, keepdim=True)
-            new_outcome_pos = weighted_sum / weight_sum
-            change_diff = self._wrap_difference_tensor(
-                new_outcome_pos - outcome_pos,
-                max_x=self.xdim - self.agent_radius,
-                max_y=self.ydim - self.agent_radius,
-            )
-            change = torch.linalg.vector_norm(change_diff, dim=-1)
-            if (change < tolerance).all():
-                break
-            outcome_pos = new_outcome_pos
-        return outcome_pos
 
     def _grid_search(
         self,
@@ -2678,6 +2655,47 @@ class Scenario(BaseScenario):
         info_dict["gradient_magnitude"] = gradient_magnitude
         return info_dict
 
+    def _aggregate_preference_values(self, preference_samples: Tensor, env_index: int = 0) -> Tensor:
+        """
+        Aggregate preference values using the configured aggregation_method.
+        
+        Args:
+            preference_samples: Tensor of shape (n_agents, num_points) containing
+                               preference values for each agent at given positions
+            env_index: Environment index for accessing per-environment weights
+                               
+        Returns:
+            Aggregated preference value tensor of shape (num_points,)
+        """
+        method = self.aggregation_method
+        
+        if method is AggregationMethod.MEAN or method is AggregationMethod.CENTROID:
+            return preference_samples.mean(dim=0)
+        elif method is AggregationMethod.MEDIAN:
+            return preference_samples.median(dim=0)[0]
+        elif method is AggregationMethod.MIN:
+            return preference_samples.min(dim=0)[0]
+        elif method is AggregationMethod.MAX:
+            return preference_samples.max(dim=0)[0]
+        elif method is AggregationMethod.WEIGHTED_MEAN:
+            if self.aggregation_weights is None:
+                # Fallback to uniform weights
+                return preference_samples.mean(dim=0)
+            # Use aggregation_weights: shape (batch_dim, n_agents) or (n_agents,)
+            if self.aggregation_weights.dim() == 1:
+                weights = self.aggregation_weights  # (n_agents,)
+            else:
+                weights = self.aggregation_weights[env_index]  # (n_agents,)
+            # preference_samples: (n_agents, num_points)
+            # weights: (n_agents,) -> expand to (n_agents, num_points)
+            weights_expanded = weights.unsqueeze(1).expand(-1, preference_samples.shape[1])
+            weighted_sum = (preference_samples * weights_expanded).sum(dim=0)
+            return weighted_sum
+        else:
+            # For methods that don't map cleanly to preference aggregation
+            # (GEOMETRIC_MEDIAN, L_P, L_INFINITY), fallback to mean
+            return preference_samples.mean(dim=0)
+
     def density_for_plot(self, env_index):
         def f(x):
             if self.topology_view == TopologyView.SINGLE:
@@ -2688,7 +2706,7 @@ class Scenario(BaseScenario):
                     agent_index=self.topology_agent_index,
                 )
             else:
-                # Average all agents' topologies for consensus visualization
+                # Aggregate all agents' topologies using the configured aggregation_method
                 samples = []
                 for agent_idx in range(self.n_agents):
                     sample = self.sample_single_env(
@@ -2697,9 +2715,11 @@ class Scenario(BaseScenario):
                         agent_index=agent_idx,
                     )
                     samples.append(sample)
-                # Average across all agents
-                avg_sample = torch.stack(samples, dim=0).mean(dim=0)
-                return avg_sample
+                # Stack samples: (n_agents, num_points) where num_points is the number of points
+                samples_tensor = torch.stack(samples, dim=0)
+                # Aggregate using the configured method
+                aggregated = self._aggregate_preference_values(samples_tensor, env_index=env_index)
+                return aggregated
 
         return f
 
