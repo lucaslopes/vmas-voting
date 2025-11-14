@@ -1,0 +1,228 @@
+\documentclass[letterpaper, 10 pt, conference]{ieeeconf}  
+
+\usepackage[
+backend=biber,
+style=ieee,
+]{biblatex}
+\addbibresource{ref.bib}
+
+\IEEEoverridecommandlockouts                              
+\overrideIEEEmargins
+
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{graphicx}
+
+% Comments Color:
+\newcommand{\review}[1]{{\color{red} R: #1}}
+\newcommand{\answer}[1]{{\color{orange} ANS: #1}}
+\newcommand{\llf}[1]{{\color{teal} LLF: #1}}
+\newcommand{\draft}[1]{{\color{teal} DRAFT: #1}}
+
+% Macros for repeated symbols
+\newcommand{\X}{\mathcal{X}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\x}{\mathbf{x}}
+\newcommand{\y}{\mathbf{y}}
+\newcommand{\xout}{\mathbf{x}_{\text{out}}}
+\newcommand{\xideal}{\mathbf{x}_{\text{ideal}}}
+\newcommand{\calN}{\mathcal{N}}
+\newcommand{\xd}{x_{\text{dim}}}
+\newcommand{\yd}{y_{\text{dim}}}
+\newcommand{\norm}[1]{\lVert #1\rVert}
+
+\title{\LARGE \bf
+Emergent Consensus from Private Preferences via Reinforcement Learning in Iterative Spatial Voting
+}
+
+\author{\href{https://lucaslopes.me}{Lucas Lopes Felipe} \\
+\textit{\href{https://www.ppgi.ufrj.br/}{Federal University of Rio de Janeiro}, Brazil}
+}
+
+
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+\pagestyle{empty}
+
+\begin{abstract}
+This proposal presents a Multi-Agent Reinforcement Learning (MARL) environment for evaluating collective decision-making in Iterative Spatial Voting (ISV). It is helpful for: (i) learn convergence policies; (ii) scaling to higher-dimensional preferences where top-down optimization is intractable; and (iii) transitioning to practice via privacy-preserving preference modeling from behavioral data. The environment benchmarks voting rules before deployment in collective choice platforms such as Decentralized Autonomous Organizations (DAOs).
+\end{abstract}
+
+\section{Introduction}
+
+Collective decision-making aggregates diverse preferences into a common choice~\cite{brandt2016introduction}. It arises in political elections, family decisions, and everyday tasks such as meeting scheduling.
+
+Available preference information shapes group satisfaction.
+At one extreme, each person suggests only a single fixed data point, such as a preferred meeting time. This minimal approach can lead to suboptimal outcomes; for example, if one person selects Tuesday morning and another chooses Thursday evening, the average might land on Wednesday afternoon, a time that is convenient for neither.
+
+At the other extreme, each participant rates their satisfaction for every possible outcome, represented as a grid with columns for days and rows for hours in the case of meeting scheduling. With this information and a given aggregated metric, one can calculate the overall satisfaction for each cell in the grid and rank them, thereby identifying the least unsatisfactory options from a social perspective.
+
+However, such complete preference maps are rarely feasible. People cannot precisely quantify their satisfaction with every possible outcome, and filling out such details is impractical. Preferences can change dynamically, making any static map quickly outdated. Even if continuously updating preference profiles were possible, such data would be highly sensitive and unlikely to be shared with an aggregator.
+
+Thus, approaches requiring minimal input while maximizing social satisfaction are essential. This research presents a hybrid agent-based simulation in a controlled environment, where the ideal ``dynamic preference topology" (the ground truth) is fully known. Agents submit single-point votes~\cite{bulteau2021aggregation} but can adapt through iterative re-voting~\cite{liekah2019multi}.
+
+The goal is to investigate whether agents, through adaptation and limited information, can learn cooperative strategies that raise collective satisfaction. To quantify efficiency losses, metrics such as the \emph{price of anarchy} are employed to measure how closely the agents' bottom-up outcomes approximate the optimal top-down solution defined by full-information social choice theory.
+
+\section{From Ideal to Simulation}
+
+Figure~\ref{fig:scenario} shows the developed MARL environment using the \emph{Vectorized Multi-Agent Simulator} (VMAS)~\cite{bettini2022vmas}.
+
+\begin{figure}
+    \centering
+    \includegraphics[width=1\linewidth]{img/voting_scenario.png}
+    \caption{Screenshot of the developed scenario for ISV in VMAS.}
+    \label{fig:scenario}
+\end{figure}
+
+\subsection{Rationale for Using VMAS}
+
+While VMAS is designed for robotics with physics-based simulation, it readily accommodates abstract scenarios. The proposed voting environment is based on the existing ``sampling" scenario,\footnote{\url{https://github.com/proroklab/VectorizedMultiAgentSimulator/blob/main/vmas/scenarios/sampling.py}} where agents explore a continuous 2D spatial arena with a shared Gaussian mixture distribution. In the proposed adaptation,\footnote{\url{https://github.com/lucaslopes/vmas-voting}} each agent receives an individual preference landscape (a personalized Gaussian mixture) rather than a common one. Agents vote via positions; outcomes are aggregated via social choice methods; rewards reflect each agent's preference at the election outcome.
+
+VMAS's vectorized architecture efficiently simulates multiple environments in parallel, making it ideal for spatial voting experiments that require batch evaluation of agent positions and preferences. This accelerates hyperparameter tuning and statistical analysis 
+while supporting standard MARL algorithms. Its modularity and visualization tools streamline prototyping and monitoring of agent behavior and convergence.
+
+\subsection{Synthetic Preference Generation}
+
+The continuous 2D preference space is $\X \subseteq \R^2$, bounded by $[-x_{\max}, x_{\max}] \times [-y_{\max}, y_{\max}]$. Each agent $i$ is assigned a preference topology defined by a mixture of $G_i$ Gaussian components, enabling flexible and multi-modal preferences.
+
+\begin{itemize}
+    \item \textbf{Center:} $\mu_{i,g}$ sampled uniformly in the arena.
+    \item \textbf{Covariance:} $\Sigma_{i,g} = \text{diag}(\sigma_{i,g}, \sigma_{i,g})$.
+    \item \textbf{Sign:} $s_{i,g} \in \{-1, +1\}$ for preference or aversion.
+    \item \textbf{Magnitude:} $m_{i,g} \in [0.5, 1.5]$ to scale the component.
+\end{itemize}
+
+The preference value for agent $i$ at position $\x$ is:
+\begin{equation}
+\label{eq:preference_value}
+u_i(\x) = \sum_{g=1}^{G_i} s_{i,g} \cdot m_{i,g} \cdot \calN(\x; \mu_{i,g}, \Sigma_{i,g})
+\end{equation}
+where $\calN$ denotes the Gaussian probability density function. 
+
+By default, the static mode generates all players' Gaussian mixture once, keeping the preference landscape fixed. To simulate the evolution of real-world preferences, a dynamic mode independently perturbs Gaussian parameters over time, yielding terrain-like fluctuations in the preference topology.
+
+\subsection{Agent Observations and Actions}
+
+Agents vote via their positions. At timestep $t$, agent $i$ selects a proposal via a movement vector $\Delta\x_i^{(t)}$, based on the observation of the current electoral outcome and other agents' positions (globally, locally, or none). Individual preferences remain private, enabling decentralized solutions. Two mobility paradigms arise:
+
+\subsubsection{Classical Game Theory (Unrestricted Mobility)}
+
+Agents can propose any point in $\X$ at each iteration, enabling radical shifts. Without continuity, movements are unpredictable, and coordination is challenging~\cite{yang2020overview}.
+
+\subsubsection{Evolutionary Game Theory (Inertial Mobility)}
+
+Agents move via physics-based dynamics, requiring the management of acceleration forces throughout iterations. Gradual motion enables observable trajectories and facilitates behavioral learning and coordination~\cite{g9020031}.
+
+Individually, an agent seeks the global maximum of its preference topology. In elections, agents face a social dilemma between self-interest and the collective outcome. They may accept a nearer local maximum over a distant higher peak to avoid alienation and destabilizing consensus.
+
+\subsection{Electoral Outcome Computation}
+\label{sec:electoral-outcome}
+
+At each timestep $t$, the aggregated outcome position $\xout^{(t)}$ is computed from agent positions $\{\x_1^{(t)}, \ldots, \x_n^{(t)}\}$
+via a chosen social choice rule (Appendix~\ref{app:aggregation-methods}). The scenario supports a wrapped-border mode, where it treats the arena as a torus with minimal toroidal distances. 
+
+Configurable aggregation rules enable investigating how different voting rules influence convergence and efficiency. Conversely, strategic agents allow the study of how various aggregation mechanisms may be exploited under adversarial behavior and are susceptible to manipulation, thereby identifying exploitable weaknesses and informing robustness.
+
+\subsection{Reward Determination}
+
+Agent $i$ receives reward $r_i^{(t)}=u_i(\xout^{(t)})$ based on preference value at the outcome, reflecting self-interested incentives driven by diverse and potentially adversarial preferences. This mirrors real-world complexity without making cooperative assumptions, and supports various reward mechanisms (Appendix~\ref{app:reward-determination}).
+
+\subsection{Ideal Point Calculation}
+
+The ideal point $\xideal$ optimizes a chosen welfare function (Appendix~\ref{app:ideal-point-methods}) and serves as ground truth for measuring the efficiency of emergent outcomes. Ideal points use grid search over a discretized space. Iterative methods (e.g., geometric median, Nash Equilibrium) use gradient-based optimization with configurable convergence tolerances.
+
+\subsection{Efficiency Quantification}
+
+To quantify efficiency between emergent outcome $\xout$ and the ideal point $\xideal$, several metrics can be used (see Appendix~\ref{app:efficiency-metrics}).
+These metrics evaluate whether agents discover cooperative strategies approaching optimal social choice solutions through decentralized, iterative adaptation.
+
+\section{From Simulation to Real-World}
+
+The immediate next phase of this work is establishing convergence: discovering algorithms enabling learning agents to find cooperative policies in the 2D space, producing outcomes approximating the ideal collective choice. This convergence process benchmarks social choice policies in DAOs~\cite{appiah2017decentralized}, participatory budgeting~\cite{majumdar2023consensus}, and political systems~\cite{bulteau2021aggregation}, providing vulnerability analysis before deployment.
+
+Following 2D convergence, the research naturally progresses to scale to higher-dimensional preference spaces involving multiple policy factors. Since top-down calculation becomes intractable, bottom-up emergent convergence through learning agents gains even greater theoretical and practical significance.
+
+Real-world transition replaces synthetic preferences with human behavioral data. Training local models on digital footprints generates dynamic preference topology via Privacy-Enhancing Technologies (PET) such as \emph{OpenMined's SyftBox},\footnote{\url{https://syftbox-documentation.openmined.org/}}
+enabling federated computation without centralized sensitive data.
+
+This preference model acts as a Representative Avatar, inspired by César Hidalgo's idea of Augmented Democracy,\footnote{\url{https://www.augmenteddemocracy.com/}}
+continuously adapting to users' evolving digital traces. This avatar negotiates in the virtual metric space, seeking consensus and maximizing collective satisfaction, thus offering a framework for a new paradigm of decentralized online political participation.
+
+\printbibliography
+
+\appendix
+
+\subsection{Aggregation Methods}
+\label{app:aggregation-methods}
+
+Outcome $\xout^{(t)}$ aggregates positions $\{\x_1^{(t)}, \ldots, \x_n^{(t)}\}$ via social choice rules:
+
+\begin{itemize}
+    \item \textbf{Mean/Centroid}: $\xout^{(t)} = \frac{1}{n}\sum_{i=1}^n \x_i^{(t)}$.
+    \item \textbf{Median}: Componentwise median of positions.
+    \item \textbf{Geometric Median}: Minimizes $\sum_{i=1}^n \norm{\xout^{(t)} - \x_i^{(t)}}_2$ (robust to outliers). 
+    \item \textbf{L$_p$ Norm}: Minimizes $\sum_{i=1}^n \norm{\xout^{(t)} - \x_i^{(t)}}_p^p$ for $p\ge1$.
+    \item \textbf{L$_\infty$ Norm}: Minimizes $\max_i \norm{\xout^{(t)} - \x_i^{(t)}}_2$ (center of smallest enclosing circle).
+    \item \textbf{Weighted Mean}: $\xout^{(t)} = \sum_{i=1}^n w_i^{(t)} \x_i^{(t)}$ (optional conviction voting).
+    \item \textbf{Min/Max}: Componentwise min/max of extreme positions.
+\end{itemize}
+
+\subsection{Reward Details}
+\label{app:reward-determination}
+
+Rewards support schemes, sharing, and extra components:
+
+\subsubsection{Schemes}
+
+\begin{itemize}
+    \item \textit{Linear}: $r_i^{(t)} = u_i(\xout^{(t)})$.
+    \item \textit{Exponential}: $r_i^{(t)} = \exp(k \cdot (u_i(\xout^{(t)}) - 1))$, amplifying utility differences.
+\end{itemize}
+
+\subsubsection{Sharing}
+
+\begin{itemize}
+    \item \textit{Individual}: Each agent receives own reward.
+    \item \textit{Shared}: Via softmin of utilities, encouraging cooperation.
+\end{itemize}
+
+\subsubsection{Extras}
+
+\begin{itemize}
+    \item \textit{Organization incentive}: Proximity to central landmark.
+    \item \textit{Conformity force}: Attraction to nearest neighbors~\cite{Felipe2025Hedonic}.
+    \item \textit{Liquid democracy}: Delegation to nearby similar agents~\cite{appiah2017decentralized}.
+\end{itemize}
+
+\subsection{Ideal Point Methods}
+\label{app:ideal-point-methods}
+
+Ideal point $\xideal$ optimizes a chosen welfare function:
+
+\begin{itemize}
+    \item \textbf{Maximin}: Maximizes $\min_i u_i(\x)$, ensuring no agent is extremely dissatisfied;
+    \item \textbf{Social Welfare}: Maximizes total utility $\sum_{i=1}^n u_i(\x)$;
+    \item \textbf{Minimax Distance}: Minimizes the maximum distance to any Gaussian center across all agents;
+    \item \textbf{Minimax Regret}: Minimizes the maximum regret (difference from each agent's ideal point);
+    \item \textbf{Nash Equilibrium}: Iteratively finds best-response positions until convergence;
+    \item \textbf{Geometric Median/Centroid}: Like aggregation methods, but over ideal points rather than positions.
+\end{itemize}
+
+\subsection{Efficiency Metrics}
+\label{app:efficiency-metrics}
+
+Measures the gap between $\xout$ and $\xideal$:
+
+\begin{itemize}
+    \item \textbf{Price of Anarchy}: Distance $d(\xout, \xideal)$ using configurable metrics (e.g., Euclidean, Manhattan, Chebyshev, Minkowski, utility-weighted Euclidean).
+    \item \textbf{Average Social Index}: Mean utility at outcome: $\text{ASI} = \frac{1}{n}\sum_{i=1}^n u_i(\xout)$. Higher is better.
+    \item \textbf{Compromise Cost}: For agent $i$, distance from ideal $\x_{i,\text{ideal}}$ to outcome: $c_i = d(\x_{i,\text{ideal}}, \xout)$. The mean and standard deviation measure fairness.
+    \item \textbf{Unfairness}: Compromise-cost coefficient of variation: $\frac{\sigma_c}{\mu_c + \epsilon}$. Lower is more equitable.
+    \item \textbf{Convergence Detection}: Detects Nash equilibrium by checking that: (1) agent positions have stabilized within a convergence window; and (2) each agent's utility gradient weighted by outcome sensitivity is below a threshold, so no agent can improve by moving.
+\end{itemize}
+
+\end{document}
